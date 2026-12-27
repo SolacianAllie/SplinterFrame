@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Night Vision dashboard app for Steam Frame.
+// Splinter Frame dashboard app for Steam Frame.
 //
-// A small SteamVR dashboard overlay ("Night Vision") that toggles the existing
+// A small SteamVR dashboard overlay ("Splinter Frame") that toggles the existing
 // frame-nightvision backend (Room View Night Vision and the upper side-camera
 // view). It only calls /home/steamos/.local/bin/frame-nightvision; all config
 // snapshots and restore logic stay in that backend.
@@ -52,7 +52,7 @@ namespace {
 
 static constexpr const char *APP_KEY = "dev.framenv.app";
 static constexpr const char *OVERLAY_KEY = "dev.framenv.panel";
-static constexpr const char *PANEL_NAME = "Night Vision";
+static constexpr const char *PANEL_NAME = "Splinter Frame";
 static constexpr uint32_t TEX_W = 800;
 static constexpr uint32_t TEX_H = 640;
 
@@ -1391,7 +1391,7 @@ static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
     // Header
     tr.draw(cv, 34, 28, "STEAM FRAME", 11, rgba(111, 159, 134, 1.0f), 1, 0);
     tr.draw(cv, 766, 28, "VR CONTROL PANEL", 11, rgba(79, 117, 100, 1.0f), 1, 2);
-    tr.draw(cv, 34, 62, "Night Vision", 37, rgba(240, 255, 245, 1.0f), 1, 0);
+    tr.draw(cv, 34, 62, "Splinter Frame", 37, rgba(240, 255, 245, 1.0f), 1, 0);
     cv.fill_rect(32, 84, 736, 1.4f, rgba(27, 53, 40, 1.0f));
 
     // Card 1: Room View Night Vision

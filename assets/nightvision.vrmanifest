@@ -10,7 +10,7 @@
       "image_path_capsule": "capsule.png",
       "is_dashboard_overlay": true,
       "show_overlay_in_quicklaunch": true,
-      "strings": { "en_us": { "name": "Night Vision", "description": "Room View Night Vision and side-camera controls" } }
+      "strings": { "en_us": { "name": "Splinter Frame", "description": "Room View Night Vision and side-camera controls" } }
     }
   ]
 }

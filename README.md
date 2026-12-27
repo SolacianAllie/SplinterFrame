@@ -21,7 +21,7 @@ It runs entirely in user space on the Steam Frame's `steamos` account, keeps Ste
   - Runs a user-systemd watchdog while active to reassert the mode, settings, and built-in IR camera source after SteamVR drops it or rewrites its config.
 
 - **Dashboard app**
-  - Adds a **Night Vision** app to the SteamVR dashboard / quick launch.
+  - Adds a **Splinter Frame** app to the SteamVR dashboard / quick launch.
   - Toggles Night Vision and side cameras independently.
   - Controls side-mirror edge inset, vertical position, and size (50–200%).
   - No SSH required during normal use.
