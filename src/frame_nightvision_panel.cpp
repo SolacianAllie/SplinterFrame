@@ -1188,6 +1188,113 @@ static void draw_lens(Canvas &cv, float cx, float cy, float radius) {
     cv.circle(cx + radius * 0.33f, cy + radius * 0.37f, radius * 0.045f, rgba(146, 255, 192, 0.6f));
 }
 
+// Soft elliptical falloff used for the Splinter Cell-style green lens flares.
+static void soft_glow_ellipse(Canvas &cv, float cx, float cy, float rx, float ry, const Color &c, float strength) {
+    if (rx <= 0.0f || ry <= 0.0f || strength <= 0.0f) return;
+    int x0 = std::max(0, int(std::floor(cx - rx)));
+    int y0 = std::max(0, int(std::floor(cy - ry)));
+    int x1 = std::min(cv.w, int(std::ceil(cx + rx)));
+    int y1 = std::min(cv.h, int(std::ceil(cy + ry)));
+    for (int py = y0; py < y1; py++) {
+        float dy = (float(py) + 0.5f - cy) / ry;
+        for (int pxx = x0; pxx < x1; pxx++) {
+            float dx = (float(pxx) + 0.5f - cx) / rx;
+            float d2 = dx * dx + dy * dy;
+            if (d2 >= 1.0f) continue;
+            float f = 1.0f - std::sqrt(d2);
+            f = f * f * (3.0f - 2.0f * f);
+            cv.blend(pxx, py, c, strength * f);
+        }
+    }
+}
+
+static void draw_spotlight_glow(Canvas &cv, float cx, float cy, float s) {
+    // Wide anamorphic flare and vertical streak, then a tight green halo.
+    soft_glow_ellipse(cv, cx, cy, 58.0f * s, 3.0f * s, rgba(22, 255, 82), 0.30f);
+    soft_glow_ellipse(cv, cx, cy, 30.0f * s, 6.2f * s, rgba(44, 255, 104), 0.24f);
+    soft_glow_ellipse(cv, cx, cy, 3.2f * s, 42.0f * s, rgba(22, 255, 82), 0.18f);
+    soft_glow_ellipse(cv, cx, cy, 20.0f * s, 17.0f * s, rgba(26, 228, 82), 0.78f);
+    soft_glow_ellipse(cv, cx, cy, 10.0f * s, 10.0f * s, rgba(92, 255, 140), 0.95f);
+}
+
+static void draw_spotlight_core(Canvas &cv, float cx, float cy, float s) {
+    cv.circle_stroke(cx, cy, 11.4f * s, 1.0f * s, rgba(34, 186, 78, 0.58f));
+    cv.circle_stroke(cx, cy, 8.5f * s, 1.6f * s, rgba(92, 255, 142, 0.98f));
+    cv.circle(cx, cy, 4.9f * s, rgba(8, 84, 32, 1.0f));
+    soft_glow_ellipse(cv, cx, cy, 4.5f * s, 4.5f * s, rgba(214, 255, 230), 1.0f);
+    cv.circle(cx, cy, 2.1f * s, rgba(252, 255, 252, 1.0f));
+}
+
+// Stylized Steam Frame headset: black visor and halo strap with six green
+// spotlight flares at the camera/IR sensor positions.
+static void draw_frame_headset(Canvas &cv, float cx, float cy, float s) {
+    soft_glow_ellipse(cv, cx, cy + 8.0f * s, 160.0f * s, 122.0f * s,
+                      rgba(14, 190, 66), 0.16f);
+
+    // Halo strap behind the visor.
+    cv.round_rect(cx - 38.0f * s, cy - 82.0f * s, 76.0f * s, 60.0f * s, 27.0f * s,
+                  rgba(7, 11, 9, 1.0f));
+    cv.round_rect_stroke(cx - 38.0f * s, cy - 82.0f * s, 76.0f * s, 60.0f * s,
+                         27.0f * s, 1.5f * s, rgba(24, 42, 31, 1.0f));
+
+    // Side arms / hinges.
+    cv.round_rect(cx - 113.0f * s, cy - 17.0f * s, 26.0f * s, 44.0f * s, 11.0f * s,
+                  rgba(6, 9, 7, 1.0f));
+    cv.round_rect(cx + 87.0f * s, cy - 17.0f * s, 26.0f * s, 44.0f * s, 11.0f * s,
+                  rgba(6, 9, 7, 1.0f));
+    cv.round_rect_stroke(cx - 113.0f * s, cy - 17.0f * s, 26.0f * s, 44.0f * s,
+                         11.0f * s, 1.2f * s, rgba(19, 33, 25, 1.0f));
+    cv.round_rect_stroke(cx + 87.0f * s, cy - 17.0f * s, 26.0f * s, 44.0f * s,
+                         11.0f * s, 1.2f * s, rgba(19, 33, 25, 1.0f));
+
+    // Curved front visor.
+    cv.round_rect(cx - 99.0f * s, cy - 37.0f * s, 198.0f * s, 84.0f * s, 40.0f * s,
+                  rgba(2, 4, 3, 1.0f));
+    cv.round_rect_stroke(cx - 99.0f * s, cy - 37.0f * s, 198.0f * s, 84.0f * s,
+                         40.0f * s, 2.2f * s, rgba(21, 41, 30, 1.0f));
+    cv.round_rect_stroke(cx - 95.0f * s, cy - 34.0f * s, 190.0f * s, 78.0f * s,
+                         37.0f * s, 1.0f * s, rgba(47, 80, 61, 0.72f));
+    cv.round_rect(cx - 88.0f * s, cy - 28.0f * s, 176.0f * s, 66.0f * s, 30.0f * s,
+                  rgba(0, 1, 1, 1.0f));
+
+    // Green light spilling along the lower rim.
+    soft_glow_ellipse(cv, cx, cy + 38.0f * s, 88.0f * s, 8.0f * s,
+                      rgba(36, 240, 96), 0.16f);
+
+    static const float lights[6][2] = {
+        {-48.0f, -15.0f}, {48.0f, -15.0f}, {-72.0f, 9.0f},
+        {72.0f, 9.0f},    {-38.0f, 28.0f}, {38.0f, 28.0f},
+    };
+    for (const auto &p : lights) {
+        float lx = cx + p[0] * s, ly = cy + p[1] * s;
+        cv.circle(lx, ly, 9.0f * s, rgba(0, 0, 0, 1.0f));
+        draw_spotlight_glow(cv, lx, ly, s);
+    }
+    for (const auto &p : lights) {
+        draw_spotlight_core(cv, cx + p[0] * s, cy + p[1] * s, s);
+    }
+}
+
+static void draw_brand_text(TextRenderer &tr, Canvas &cv, float x, float y, const std::string &s, int px,
+                            int face, int align) {
+    // Subtle green bloom behind crisp white lettering.
+    tr.draw(cv, x - 1.2f, y, s, px, rgba(32, 230, 92, 0.16f), face, align);
+    tr.draw(cv, x + 1.2f, y, s, px, rgba(32, 230, 92, 0.16f), face, align);
+    tr.draw(cv, x, y + 1.0f, s, px, rgba(32, 230, 92, 0.16f), face, align);
+    tr.draw(cv, x, y, s, px, rgba(244, 255, 247, 1.0f), face, align);
+}
+
+static void mask_rounded_icon(Canvas &cv, float x, float y, float w, float h, float r) {
+    for (int py = 0; py < cv.h; py++) {
+        for (int pxx = 0; pxx < cv.w; pxx++) {
+            float d = Canvas::sd_round_rect(float(pxx) + 0.5f, float(py) + 0.5f, x, y, w, h, r);
+            float cov = std::max(0.0f, std::min(1.0f, 0.5f - d));
+            uint8_t *p = &cv.px[(size_t(py) * size_t(cv.w) + size_t(pxx)) * 4];
+            p[3] = uint8_t(std::lround(float(p[3]) * cov));
+        }
+    }
+}
+
 static void draw_card(Canvas &cv, float x, float y, float w, float h, bool active) {
     cv.round_rect(x, y + 3.0f, w, h, 18.0f, rgba(0, 0, 0, 0.22f));
     cv.round_rect(x, y, w, h, 18.0f, rgba(13, 31, 22, 1.0f));
@@ -1586,63 +1693,63 @@ static bool generate_assets(const std::string &dir) {
         return false;
     }
 
-    // 256x256 dashboard thumbnail / desktop icon
+    // 256x256 dashboard thumbnail / desktop icon: Steam Frame silhouette
+    // with six green IR/camera spotlights in the style of Splinter Cell.
     {
         Canvas icon(256, 256);
         icon.clear(rgba(0, 0, 0, 0));
-        icon.round_rect(0, 0, 256, 256, 54, rgba(10, 25, 17, 1.0f));
-        icon.round_rect_stroke(1.5f, 1.5f, 253, 253, 53, 3.0f, rgba(49, 119, 84, 1.0f));
-        icon.circle(128, 128, 124, rgba(0, 0, 0, 0));
-        draw_lens(icon, 128, 128, 68);
+        icon.vertical_gradient(rgba(4, 10, 6, 1.0f), rgba(0, 0, 0, 1.0f));
+        icon.round_rect(0, 0, 256, 256, 54, rgba(2, 7, 4, 1.0f));
+        draw_frame_headset(icon, 128.0f, 128.0f, 1.0f);
+        icon.round_rect_stroke(1.5f, 1.5f, 253, 253, 53, 2.5f, rgba(38, 112, 64, 0.9f));
+        mask_rounded_icon(icon, 0.0f, 0.0f, 256.0f, 256.0f, 54.0f);
         if (!write_png(dir + "/icon.png", icon)) return false;
     }
 
-    // 460x215 Steam library header
+    // 460x215 Steam library header.
     {
         Canvas hdr(460, 215);
-        hdr.vertical_gradient(rgba(12, 29, 20, 1.0f), rgba(6, 14, 10, 1.0f));
-        hdr.round_rect(0, 0, 460, 215, 0, rgba(0, 0, 0, 0));
-        // subtle side glow
-        hdr.circle(104, 108, 118, rgba(63, 224, 138, 0.05f));
-        draw_lens(hdr, 100, 108, 58);
-        tr.draw(hdr, 190, 78, "Night Vision", 37, rgba(240, 255, 245, 1.0f), 1, 0);
-        tr.draw(hdr, 191, 119, "Room View + Side Camera controls", 15, rgba(156, 188, 171, 1.0f), 0, 0);
+        hdr.vertical_gradient(rgba(4, 10, 6, 1.0f), rgba(0, 0, 0, 1.0f));
+        soft_glow_ellipse(hdr, 108.0f, 112.0f, 135.0f, 112.0f, rgba(14, 170, 62), 0.12f);
+        draw_frame_headset(hdr, 108.0f, 110.0f, 0.68f);
+        draw_brand_text(tr, hdr, 198.0f, 74.0f, "SPLINTERFRAME", 26, 1, 0);
+        tr.draw(hdr, 199.0f, 107.0f, "NIGHT VISION + SIDE CAMERAS", 10, rgba(168, 210, 184, 1.0f), 0, 0);
         // feature pills
-        const char *labels[] = {"IR ROOM VIEW", "SIDE CAMS"};
-        float widths[] = {112, 92};
-        float xx = 191;
+        const char *labels[] = {"IR ROOM VIEW", "SIDE MIRRORS"};
+        float widths[] = {109, 104};
+        float xx = 199.0f;
         for (int i = 0; i < 2; i++) {
-            hdr.round_rect(xx, 144, widths[i], 28, 14, rgba(20, 52, 36, 1.0f));
-            hdr.round_rect_stroke(xx, 144, widths[i], 28, 14, 1.2f, rgba(43, 108, 77, 1.0f));
-            tr.draw(hdr, xx + widths[i] * 0.5f, 158, labels[i], 10, rgba(166, 243, 199, 1.0f), 1, 1);
-            xx += widths[i] + 10;
+            hdr.round_rect(xx, 135.0f, widths[i], 27.0f, 13.5f, rgba(7, 24, 14, 1.0f));
+            hdr.round_rect_stroke(xx, 135.0f, widths[i], 27.0f, 13.5f, 1.2f, rgba(48, 150, 88, 0.95f));
+            tr.draw(hdr, xx + widths[i] * 0.5f, 148.5f, labels[i], 9, rgba(180, 255, 207, 1.0f), 1, 1);
+            xx += widths[i] + 9.0f;
         }
+        tr.draw(hdr, 199.0f, 184.0f, "STEAM FRAME NIGHT-VISION GEAR", 8, rgba(86, 145, 108, 1.0f), 0, 0);
         if (!write_png(dir + "/header.png", hdr)) return false;
     }
 
-    // 600x900 library capsule
+    // 600x900 library capsule.
     {
         Canvas cap(600, 900);
-        cap.vertical_gradient(rgba(13, 32, 22, 1.0f), rgba(5, 12, 8, 1.0f));
-        cap.circle(300, 292, 288, rgba(63, 224, 138, 0.055f));
-        cap.circle(300, 292, 214, rgba(63, 224, 138, 0.06f));
-        draw_lens(cap, 300, 292, 134);
-        tr.draw(cap, 300, 535, "Night Vision", 58, rgba(240, 255, 245, 1.0f), 1, 1);
-        tr.draw(cap, 300, 598, "Room View & Side Cameras", 24, rgba(158, 190, 173, 1.0f), 0, 1);
-        const char *pills[] = {"ROOM VIEW", "IR EMITTER", "SIDE CAMS"};
-        float widths[] = {115, 112, 105};
+        cap.vertical_gradient(rgba(4, 11, 6, 1.0f), rgba(0, 0, 0, 1.0f));
+        soft_glow_ellipse(cap, 300.0f, 322.0f, 275.0f, 245.0f, rgba(14, 170, 62), 0.14f);
+        draw_frame_headset(cap, 300.0f, 318.0f, 1.45f);
+        draw_brand_text(tr, cap, 300.0f, 548.0f, "SPLINTERFRAME", 48, 1, 1);
+        tr.draw(cap, 300.0f, 604.0f, "CHEAP NIGHT-VISION GEAR", 17, rgba(168, 210, 184, 1.0f), 0, 1);
+        const char *pills[] = {"IR ROOM VIEW", "SIDE MIRRORS", "STEAM VR"};
+        float widths[] = {129, 126, 112};
         float total = 0;
         for (float w : widths) total += w;
-        total += 2 * 14;
-        float xx = 300 - total * 0.5f;
+        total += 2 * 12;
+        float xx = 300.0f - total * 0.5f;
         for (int i = 0; i < 3; i++) {
-            cap.round_rect(xx, 668, widths[i], 40, 20, rgba(20, 52, 36, 1.0f));
-            cap.round_rect_stroke(xx, 668, widths[i], 40, 20, 1.4f, rgba(43, 108, 77, 1.0f));
-            tr.draw(cap, xx + widths[i] * 0.5f, 688, pills[i], 12, rgba(166, 243, 199, 1.0f), 1, 1);
-            xx += widths[i] + 14;
+            cap.round_rect(xx, 670.0f, widths[i], 38.0f, 19.0f, rgba(7, 24, 14, 1.0f));
+            cap.round_rect_stroke(xx, 670.0f, widths[i], 38.0f, 19.0f, 1.3f, rgba(48, 150, 88, 0.95f));
+            tr.draw(cap, xx + widths[i] * 0.5f, 689.0f, pills[i], 11, rgba(180, 255, 207, 1.0f), 1, 1);
+            xx += widths[i] + 12.0f;
         }
-        cap.fill_rect(234, 790, 132, 1.2f, rgba(38, 76, 56, 1.0f));
-        tr.draw(cap, 300, 822, "STEAM FRAME", 13, rgba(104, 146, 124, 1.0f), 1, 1);
+        cap.fill_rect(234.0f, 790.0f, 132.0f, 1.2f, rgba(31, 82, 50, 1.0f));
+        tr.draw(cap, 300.0f, 822.0f, "VALVE STEAM FRAME", 12, rgba(95, 150, 112, 1.0f), 1, 1);
         if (!write_png(dir + "/capsule.png", cap)) return false;
     }
     return true;
