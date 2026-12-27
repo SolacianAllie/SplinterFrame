@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
 // Night Vision dashboard app for Steam Frame.
 //
 // A small SteamVR dashboard overlay ("Night Vision") that toggles the existing

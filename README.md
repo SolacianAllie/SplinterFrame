@@ -136,4 +136,8 @@ The dashboard app exposes the same Night Vision and side-camera toggles plus mir
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+SplinterFrame is free software licensed under the **GNU General Public License, version 3 or later** (`GPL-3.0-or-later`) — see [LICENSE](LICENSE).
+
+You may use, study, modify, and share it. If you distribute a fork or modified version, you must also keep it open source under the same license and make the corresponding source available, so improvements remain open and can be pulled back upstream. Pull requests and forks are welcome.
+
+Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

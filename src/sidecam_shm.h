@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #ifndef SIDECAM_SHM_H
 #define SIDECAM_SHM_H
 

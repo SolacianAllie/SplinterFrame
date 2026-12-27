@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
 // Read/change SteamVR's private passthrough camera source selection.
 //
 // The Arcturus Vision colour module presents its own colour camera feed to

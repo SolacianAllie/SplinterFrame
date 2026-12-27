@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Toggleable Night Vision and side-camera view for Steam Frame.
 
 Night Vision turns on full-screen Room View (from the IR tracking cameras),

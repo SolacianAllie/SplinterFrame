@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
 // Side-camera SteamVR overlay viewer.
 // Maps /dev/shm/frame-sidecam filled by libsidecam-hook.so inside XRService
 // and presents a head-locked wide night-vision overlay.
