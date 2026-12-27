@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Night Vision
+Comment=Toggle Night Vision and side cameras from the SteamVR dashboard
+Exec=/home/steamos/.local/lib/frame-nightvision-app/frame-nightvision-panel --show
+Icon=/home/steamos/.local/share/frame-nightvision-app/icon.png
+Terminal=false
+Categories=Utility;
+StartupNotify=true

@@ -1,0 +1,2007 @@
+#!/usr/bin/env python3
+"""Toggleable Night Vision and side-camera view for Steam Frame.
+
+Night Vision turns on full-screen Room View (from the IR tracking cameras),
+the IR emitter, the headset's existing monochrome passthrough tint, and
+invisible boundary settings.  A user-systemd watchdog reasserts the state
+while Night Vision is on.  Turning it off stops the watchdog, restores the
+live SteamVR settings / Room View / IR LED state that were present before
+activation, and restores the original steamvr.vrsettings file byte-for-byte.
+
+The side-camera view copies the headset's upper-left / upper-right tracking
+camera frames out of XRService via an inert LD_PRELOAD hook and renders a
+head-locked night-vision overlay with two side mirrors on a curved overlay that
+wraps toward the viewer near the edges.  It can run alongside Night Vision or
+by itself.  The hook preload drop-in and hook library
+are owned by the Night Vision app and kept installed permanently so enabling
+side cameras does not require restarting SteamVR.
+
+Usage: frame-nightvision on|off|toggle|status
+       frame-nightvision side [on|off|toggle|status|position [reset|left <x> <y>|right <x> <y>|scale <percent>]]
+"""
+
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = HOME / ".local/state/frame-nightvision"
+STATE_FILE = STATE_DIR / "state.json"
+CONFIG_SNAPSHOT = STATE_DIR / "steamvr.vrsettings.before"
+WATCHDOG_LOG = STATE_DIR / "watchdog.log"
+WATCHDOG_PID = STATE_DIR / "watchdog.pid"
+LOCK_FILE = STATE_DIR / "lock"
+
+SIDE_STATE_FILE = STATE_DIR / "sidecam.json"
+SIDE_CONFIG_SNAPSHOT = STATE_DIR / "sidecam.steamvr.vrsettings.before"
+SIDE_VIEWER_LOG = STATE_DIR / "sidecam-viewer.log"
+SIDE_VIEWER_UNIT = "frame-sidecam-viewer.service"
+SIDE_VIEWER_UNIT_NAME = "frame-sidecam-viewer"
+SIDE_POSITION_FILE = HOME / ".config/frame-sidecam/positions"
+SIDE_DROPIN = HOME / ".config/systemd/user/steamvr.service.d/sidecam.conf"
+SIDE_HOOK = HOME / ".local/lib/frame-nightvision-app/libsidecam-hook.so"
+SIDE_HOOK_BACKUP = HOME / ".local/share/frame-nightvision-app/libsidecam-hook.so"
+SIDE_HOOK_LEGACY = HOME / ".local/lib/sidecam/libsidecam-hook.so"
+SIDE_VIEWER = HOME / ".local/lib/frame-sidecam/sidecam_viewer"
+SIDE_SHM = "/dev/shm/frame-sidecam"
+SIDE_SHM_MAGIC = 0x53444341
+SIDE_SHM_VERSION = 3
+SIDE_SHM_MIN_SIZE = 614536
+SIDE_POSITION_DEFAULTS = {"left_x": 210, "left_y": 250, "right_x": 910, "right_y": 250, "scale": 100}
+SIDE_POSITION_ORDER = ("left_x", "left_y", "right_x", "right_y", "scale")
+SIDE_POSITION_FORMAT_VERSION = 3
+SIDE_PREVIEW_BASE_W = 160
+SIDE_PREVIEW_BASE_H = 213
+SIDE_PREVIEW_SCALE_MIN = 50
+SIDE_PREVIEW_SCALE_MAX = 200
+SIDE_VIEW_TEX_W = 1280
+SIDE_VIEW_TEX_H = 1557
+SIDE_OLD_NORM_VIEW_TEX_H = 1920
+SIDE_LEGACY_VIEW_TEX_H = 480
+SIDE_VIEW_PIXEL_M = 0.001875
+SIDE_VIEW_VERTICAL_CENTER_M = -0.2854
+SIDE_VIEW_TOP_M = SIDE_VIEW_VERTICAL_CENTER_M + SIDE_VIEW_TEX_H * 0.5 * SIDE_VIEW_PIXEL_M
+SIDE_POS_Y_MIN = 0
+SIDE_POS_Y_MAX = 500
+SIDE_POS_Y_PHYS_MIN = 100
+SIDE_POS_Y_PHYS_MAX = 400
+SIDE_POS_EDGE_PHYS_MIN = 150
+SIDE_POS_Y_CENTER = 250
+
+CONFIG_PATH = HOME / ".config/openvr/config/steamvr.vrsettings"
+VR_LOG_DIR = HOME / ".local/share/Steam/logs"
+VR_LOG = VR_LOG_DIR / "vrserver.txt"
+VRCmd = "/opt/steamvr/bin/linuxarm64/vrcmd"
+LED_DIR = Path("/sys/class/leds/mp3317-scene-illum-ir")
+SYSTEMCTL = "/usr/bin/systemctl"
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+PGREP = "/usr/bin/pgrep"
+
+WATCHDOG_UNIT = "frame-nightvision-watchdog.service"
+TARGET_HUE = 0.33  # fallback only; normal use copies the pre-activation hue
+DEFAULT_IR_BRIGHTNESS = 1279
+ROOMVIEW_PORT = 27062
+ROOMVIEW_TARGET = "vrcompositor_systemlayer"
+LOOP_INTERVAL = 1.0
+SETTINGS_CHECK_INTERVAL = 8.0
+
+# Keys are SteamVR section.key.  We only snapshot/touch the settings Night
+# Vision changes; steamvr.disableChaperone is deliberately left alone because
+# Steam Frame draws its own walls when the Chaperone System is disabled.
+SETTINGS = (
+    # key,                                                vrcmd type, python type
+    ("steamvr.contentAwareRoomviewMonochromeTint",       "bool",  bool),
+    ("camera.monochromeTintHue",                         "float", float),
+    ("collisionBounds.CollisionBoundsColorGammaA",       "int",   int),
+    ("camera.cameraBoundsColorGammaA",                   "int",   int),
+    ("collisionBounds.CollisionBoundsGroundPerimeterOn", "bool",  bool),
+)
+
+def night_values(hue):
+    return {
+        "steamvr.contentAwareRoomviewMonochromeTint": False,
+        "camera.monochromeTintHue": float(hue),
+        "collisionBounds.CollisionBoundsColorGammaA": 0,
+        "camera.cameraBoundsColorGammaA": 0,
+        "collisionBounds.CollisionBoundsGroundPerimeterOn": False,
+    }
+
+STOP_WATCHDOG = False
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def wlog(msg, state_dir=None):
+    """Append a line to the watchdog log (used from the background service)."""
+    d = Path(state_dir) if state_dir else STATE_DIR
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        with open(d / "watchdog.log", "a", encoding="utf-8") as f:
+            ts = datetime.now().astimezone().isoformat(timespec="seconds")
+            f.write(f"{ts} {msg}\n")
+            f.flush()
+    except OSError:
+        pass
+
+
+def run(cmd, timeout=6.0):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s: {' '.join(cmd)}"
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+def ensure_state_dir():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(STATE_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def read_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_state(state):
+    ensure_state_dir()
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE_FILE)
+    try:
+        os.chmod(STATE_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def read_side_state():
+    try:
+        with open(SIDE_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_side_state(state):
+    ensure_state_dir()
+    tmp = SIDE_STATE_FILE.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, SIDE_STATE_FILE)
+    try:
+        os.chmod(SIDE_STATE_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def side_is_active():
+    state = read_side_state()
+    return bool(state and state.get("active"))
+
+
+def nv_is_active():
+    state = read_state()
+    return bool(state and state.get("active"))
+
+
+class Lock:
+    def __init__(self, timeout=12.0):
+        self.timeout = timeout
+        self.fd = None
+
+    def __enter__(self):
+        ensure_state_dir()
+        self.fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    self.fd = None
+                    raise TimeoutError("another frame-nightvision command is busy")
+                time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = None
+
+
+# --------------------------------------------------------------------------- #
+# SteamVR / vrcmd access
+# --------------------------------------------------------------------------- #
+
+def vr_get(key, typ):
+    flag = {"float": "--settings-float", "int": "--settings-int",
+            "bool": "--settings-bool"}[typ]
+    rc, out, err = run([VRCmd, flag, key], timeout=4.0)
+    if rc != 0:
+        raise RuntimeError(f"vrcmd {flag} {key} failed ({rc}): {err or out}")
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith(key + "="):
+            raw = line.split("=", 1)[1].strip()
+            if typ == "bool":
+                if raw.lower() in ("true", "1"):
+                    return True
+                if raw.lower() in ("false", "0"):
+                    return False
+                raise RuntimeError(f"bad bool for {key}: {raw!r}")
+            if typ == "int":
+                return int(float(raw))
+            return float(raw)
+    raise RuntimeError(f"vrcmd did not return {key}: {out!r} {err!r}")
+
+
+def values_equal(typ, a, b):
+    if typ == "float":
+        return abs(float(a) - float(b)) <= 2e-4
+    if typ == "int":
+        return int(a) == int(b)
+    return bool(a) is bool(b)
+
+
+def vr_set(key, typ, value, verify=True):
+    flag = {"float": "--set-settings-float", "int": "--set-settings-int",
+            "bool": "--set-settings-bool"}[typ]
+    if typ == "bool":
+        arg = "1" if bool(value) else "0"
+    elif typ == "int":
+        arg = str(int(value))
+    else:
+        arg = repr(float(value))
+    rc, out, err = run([VRCmd, flag, key, arg], timeout=4.0)
+    if rc != 0:
+        raise RuntimeError(f"vrcmd {flag} {key} {arg} failed ({rc}): {err or out}")
+    if verify:
+        got = vr_get(key, typ)
+        if not values_equal(typ, got, value):
+            raise RuntimeError(
+                f"setting {key} did not stick: wanted {value!r}, got {got!r}")
+
+
+def vr_available():
+    try:
+        vr_get("camera.monochromeTintHue", "float")
+        return True
+    except Exception:
+        return False
+
+
+def vrserver_pid():
+    rc, out, _ = run([PGREP, "-x", "vrserver"], timeout=3.0)
+    if rc != 0:
+        return None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            return int(line)
+    return None
+
+
+def wait_for_steamvr(timeout=30.0):
+    """Wait for vrserver+vrcmd to be usable; starts steamvr.service if needed."""
+    if vrserver_pid() is not None and vr_available():
+        return True
+    rc, out, _ = run([SYSTEMCTL, "--user", "is-active", "steamvr.service"], timeout=4.0)
+    if out.strip() != "active":
+        log("SteamVR is not running; starting steamvr.service ...")
+        run([SYSTEMCTL, "--user", "start", "steamvr.service"], timeout=15.0)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if vrserver_pid() is not None and vr_available():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def wait_for_mailbox(timeout=12.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", ROOMVIEW_PORT), timeout=0.5):
+                return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# Room View mailbox websocket
+# --------------------------------------------------------------------------- #
+
+def roomview_send(enabled, read_timeout=0.25):
+    """Send set_camera_roomview_enabled via vrwebhelper's localhost mailbox."""
+    target_enabled = bool(enabled)
+    message = {"type": "set_camera_roomview_enabled", "enabled": target_enabled}
+    s = socket.create_connection(("127.0.0.1", ROOMVIEW_PORT), timeout=2.0)
+    try:
+        s.settimeout(2.0)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = ("GET / HTTP/1.1\r\n"
+               "Host: 127.0.0.1:27062\r\n"
+               "Upgrade: websocket\r\n"
+               "Connection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\n"
+               "Sec-WebSocket-Version: 13\r\n"
+               "Origin: http://127.0.0.1:27062\r\n\r\n")
+        s.sendall(req.encode("ascii"))
+        hdr = b""
+        while b"\r\n\r\n" not in hdr:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            hdr += chunk
+            if len(hdr) > 65536:
+                break
+        if not hdr or b" 101 " not in hdr.split(b"\r\n", 1)[0]:
+            raise RuntimeError(f"mailbox websocket handshake failed: {hdr[:160]!r}")
+
+        def text_frame(text):
+            data = text.encode("utf-8")
+            mask = os.urandom(4)
+            n = len(data)
+            if n < 126:
+                head = bytes([0x81, 0x80 | n])
+            elif n < 65536:
+                head = bytes([0x81, 0x80 | 126]) + struct.pack("!H", n)
+            else:
+                head = bytes([0x81, 0x80 | 127]) + struct.pack("!Q", n)
+            return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+        ident = f"framework_controls/nv-{os.getpid()}-{int(time.time() * 1000) & 0xffff}"
+        for text in (f"mailbox_open {ident}",
+                     f"mailbox_send {ROOMVIEW_TARGET} "
+                     + json.dumps(message, separators=(",", ":")),
+                     "websocket_close"):
+            s.sendall(text_frame(text))
+        s.settimeout(read_timeout)
+        try:
+            while True:
+                data = s.recv(4096)
+                if not data:
+                    break
+        except (socket.timeout, OSError):
+            pass
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+    return target_enabled
+
+
+def roomview_original_state():
+    """Read the latest Room View rendering mode reported in vrserver.txt."""
+    try:
+        with open(VR_LOG, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - 4 * 1024 * 1024))
+            data = f.read()
+        matches = re.findall(rb'"currentRoomViewRenderingMode"\s*:\s*(\d+)', data)
+        if matches:
+            return int(matches[-1]) != 0
+    except OSError:
+        pass
+    return False
+
+
+def roomview_current_state():
+    return roomview_original_state()
+
+
+# --------------------------------------------------------------------------- #
+# IR emitter LED
+# --------------------------------------------------------------------------- #
+
+def led_write(name, value):
+    path = LED_DIR / name
+    with open(path, "w", encoding="ascii") as f:
+        f.write(str(value))
+
+
+def led_read():
+    state = (LED_DIR / "led_state").read_text().strip()
+    brightness = int((LED_DIR / "brightness").read_text().strip())
+    return state, brightness
+
+
+def led_snapshot():
+    state, brightness = led_read()
+    return {"led_state": state, "brightness": brightness,
+            "enabled": state.lower() == "enable" and brightness > 0}
+
+
+def led_ensure_on():
+    state, brightness = led_read()
+    if state.lower() != "enable":
+        led_write("led_state", 1)
+        state, brightness = led_read()
+    if brightness <= 0:
+        led_write("brightness", DEFAULT_IR_BRIGHTNESS)
+        state, brightness = led_read()
+    if state.lower() != "enable" or brightness <= 0:
+        raise RuntimeError(f"IR LED did not enable (state={state!r}, brightness={brightness})")
+    return state, brightness
+
+
+def xrservice_led_enabled(default):
+    """Return what XRService currently wants the IR emitters set to.
+
+    XRService turns the emitters on/off itself as tracking/presence changes and
+    logs each transition.  If the wearer puts the headset on or takes it off
+    while Night Vision is active, the latest XRService transition is the normal
+    state to leave behind on OFF; fall back to the pre-activation snapshot.
+    """
+    try:
+        logs = sorted(VR_LOG_DIR.glob("XRService-*.log"),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+        if not logs:
+            return default
+        with open(logs[0], "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - 4 * 1024 * 1024))
+            data = f.read()
+        matches = re.findall(rb"\[IREmitters\] IR Emitters Turned (On|Off)", data)
+        if matches:
+            return matches[-1] == b"On"
+    except OSError:
+        pass
+    return default
+
+
+def led_restore(orig):
+    # Restore the exact pre-activation snapshot.  Do not let XRService log
+    # heuristics override it: XRService can log an emitter transition while
+    # Night Vision/side-camera is active, which must not leak past OFF.
+    if not isinstance(orig, dict):
+        orig = {"enabled": False, "brightness": 0}
+    if bool(orig.get("enabled")):
+        led_write("led_state", 1)
+        target = int(orig.get("brightness") or DEFAULT_IR_BRIGHTNESS)
+        if target > 0:
+            led_write("brightness", target)
+        return led_read()
+    # Verified disable order: brightness first, then led_state.
+    led_write("brightness", 0)
+    led_write("led_state", 0)
+    return led_read()
+
+
+# --------------------------------------------------------------------------- #
+# Config file snapshot / restore
+# --------------------------------------------------------------------------- #
+
+def snapshot_file(path, dest, mode=None):
+    ensure_state_dir()
+    data = path.read_bytes()
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, dest)
+    return hashlib.sha256(data).hexdigest(), len(data)
+
+
+def config_hash():
+    try:
+        return sha256_file(CONFIG_PATH)
+    except OSError:
+        return None
+
+
+def config_stat_key():
+    try:
+        st = CONFIG_PATH.stat()
+        return (st.st_mtime_ns, st.st_size, config_hash())
+    except OSError:
+        return None
+
+
+def wait_config_settle(quiet=0.8, timeout=5.0):
+    """Wait until SteamVR has stopped rewriting steamvr.vrsettings for `quiet`s."""
+    last = config_stat_key()
+    last_change = time.monotonic()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.15)
+        cur = config_stat_key()
+        if cur != last:
+            last = cur
+            last_change = time.monotonic()
+        elif time.monotonic() - last_change >= quiet:
+            return True
+    return False
+
+
+def restore_config_snapshot(expected_hash=None, mode=None, verify_quiet=0.8):
+    """Atomically restore the saved steamvr.vrsettings and verify it stays put."""
+    if not CONFIG_SNAPSHOT.exists():
+        raise RuntimeError(f"missing config snapshot {CONFIG_SNAPSHOT}")
+    data = CONFIG_SNAPSHOT.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if expected_hash and digest != expected_hash:
+        raise RuntimeError(
+            f"config snapshot hash mismatch: expected {expected_hash}, file is {digest}")
+    try:
+        orig_mode = CONFIG_PATH.stat().st_mode & 0o777
+    except OSError:
+        orig_mode = 0o644
+    if mode is not None:
+        orig_mode = int(mode)
+    parent = CONFIG_PATH.parent
+    parent.mkdir(parents=True, exist_ok=True)
+
+    last_err = None
+    for _ in range(8):
+        fd, tmp_name = tempfile.mkstemp(prefix=".steamvr.vrsettings.nv-", dir=str(parent))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, orig_mode)
+            os.replace(tmp_name, CONFIG_PATH)
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            time.sleep(0.25)
+            continue
+        # Confirm SteamVR did not rewrite the file immediately afterwards.
+        stable_since = time.monotonic()
+        ok = False
+        while time.monotonic() - stable_since < verify_quiet + 0.6:
+            time.sleep(0.15)
+            cur = config_hash()
+            if cur != digest:
+                break
+            if time.monotonic() - stable_since >= verify_quiet:
+                ok = True
+                break
+        if ok:
+            return digest
+        time.sleep(0.3)
+    if last_err:
+        raise RuntimeError(f"could not restore config snapshot: {last_err}")
+    raise RuntimeError(
+        f"config snapshot was overwritten by SteamVR (now {config_hash()}, want {digest})")
+
+
+# --------------------------------------------------------------------------- #
+# Side-camera view (XRService preload hook + Vulkan overlay viewer)
+# --------------------------------------------------------------------------- #
+
+def save_config_snapshot_to(dest):
+    if not CONFIG_PATH.exists():
+        raise RuntimeError(f"SteamVR config not found: {CONFIG_PATH}")
+    mode = CONFIG_PATH.stat().st_mode & 0o777
+    digest, size = snapshot_file(CONFIG_PATH, dest, mode=mode)
+    return {"path": str(CONFIG_PATH), "snapshot": dest.name,
+            "sha256": digest, "size": size, "mode": mode}
+
+
+def copy_config_snapshot(src, dest, base_info=None):
+    if not src.exists():
+        raise RuntimeError(f"missing config snapshot {src}")
+    info = dict(base_info or {})
+    mode = info.get("mode")
+    if mode is None:
+        mode = 0o644
+    digest, size = snapshot_file(src, dest, mode=int(mode))
+    info.update({"path": str(CONFIG_PATH), "snapshot": dest.name,
+                 "sha256": digest, "size": size, "mode": int(mode)})
+    info.pop("restored_sha256", None)
+    return info
+
+
+def side_shm_header():
+    try:
+        with open(SIDE_SHM, "rb") as f:
+            head = f.read(40)
+            if len(head) < 40:
+                return None
+            magic, active, viewer_pid, version, hook_pid, reserved = struct.unpack_from("<IIIIII", head, 0)
+            total0, total1 = struct.unpack_from("<QQ", head, 24)
+            cams = []
+            slot_size = 48 + 307200
+            for i in range(2):
+                f.seek(40 + i * slot_size)
+                sh = f.read(48)
+                if len(sh) < 48:
+                    cams.append({"seq": 0, "frame_count": 0})
+                else:
+                    seq = struct.unpack_from("<I", sh, 4)[0]
+                    fc = struct.unpack_from("<Q", sh, 40)[0]
+                    cams.append({"seq": seq, "frame_count": fc})
+        return {"magic": magic, "active": active, "viewer_pid": viewer_pid,
+                "version": version, "hook_pid": hook_pid, "reserved": reserved,
+                "total_frames": [total0, total1], "cams": cams}
+    except (OSError, struct.error):
+        return None
+
+
+def side_shm_set_active(active, viewer_pid=None):
+    try:
+        fd = os.open(SIDE_SHM, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        if os.pwrite(fd, struct.pack("<I", 1 if active else 0), 4) != 4:
+            return False
+        if viewer_pid is not None:
+            os.pwrite(fd, struct.pack("<I", int(viewer_pid) & 0xffffffff), 8)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def xrservice_pids():
+    rc, out, _ = run([PGREP, "-f", "^XRService( |$)"], timeout=3.0)
+    if rc != 0:
+        return []
+    return [int(line.strip()) for line in out.splitlines() if line.strip().isdigit()]
+
+
+def side_hook_loaded():
+    h = side_shm_header()
+    if not h or h["magic"] != SIDE_SHM_MAGIC or h["version"] != SIDE_SHM_VERSION:
+        return False
+    return h["hook_pid"] in xrservice_pids()
+
+
+def side_wait_hook(timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if side_hook_loaded():
+            return side_shm_header()
+        time.sleep(0.25)
+    return None
+
+
+def _atomic_write_text(path, text, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def preview_size(scale):
+    scale = max(SIDE_PREVIEW_SCALE_MIN, min(SIDE_PREVIEW_SCALE_MAX, int(scale)))
+    return ((SIDE_PREVIEW_BASE_W * scale + 50) // 100,
+            (SIDE_PREVIEW_BASE_H * scale + 50) // 100)
+
+
+def normalize_side_positions(pos):
+    clean = {}
+    for key in SIDE_POSITION_ORDER:
+        clean[key] = int(pos.get(key, SIDE_POSITION_DEFAULTS[key]))
+    clean["scale"] = max(SIDE_PREVIEW_SCALE_MIN,
+                         min(SIDE_PREVIEW_SCALE_MAX, clean["scale"]))
+    pw, ph = preview_size(clean["scale"])
+    edge_max = SIDE_VIEW_TEX_W // 2 - pw  # mirrors may touch at the centre, never overlap
+    left_inset = max(SIDE_POS_EDGE_PHYS_MIN, min(edge_max, clean["left_x"]))
+    right_inset = max(SIDE_POS_EDGE_PHYS_MIN,
+                      min(edge_max, SIDE_VIEW_TEX_W - (clean["right_x"] + pw)))
+    clean["left_x"] = left_inset
+    clean["right_x"] = SIDE_VIEW_TEX_W - pw - right_inset
+    clean["left_y"] = max(SIDE_POS_Y_PHYS_MIN, min(SIDE_POS_Y_PHYS_MAX, clean["left_y"]))
+    clean["right_y"] = max(SIDE_POS_Y_PHYS_MIN, min(SIDE_POS_Y_PHYS_MAX, clean["right_y"]))
+    return clean
+
+
+def set_shared_scale(pos, scale):
+    scale = max(SIDE_PREVIEW_SCALE_MIN, min(SIDE_PREVIEW_SCALE_MAX, int(scale)))
+    pos = normalize_side_positions(pos)
+    if scale == pos["scale"]:
+        return pos
+    old_w, old_h = preview_size(pos["scale"])
+    new_w, new_h = preview_size(scale)
+    left_gap = pos["left_x"]
+    right_gap = SIDE_VIEW_TEX_W - (pos["right_x"] + old_w)
+
+    def physical_center(y, ph):
+        return SIDE_VIEW_TOP_M - (
+            y * (SIDE_VIEW_TEX_H - ph) / SIDE_POS_Y_MAX + ph * 0.5) * SIDE_VIEW_PIXEL_M
+
+    def y_from_physical_center(center_m, ph):
+        span = SIDE_VIEW_TEX_H - ph
+        y = SIDE_POS_Y_MAX * (((SIDE_VIEW_TOP_M - center_m) / SIDE_VIEW_PIXEL_M - ph * 0.5) / span)
+        return max(SIDE_POS_Y_PHYS_MIN, min(SIDE_POS_Y_PHYS_MAX, int(y + 0.5)))
+
+    left_center = physical_center(pos["left_y"], old_h)
+    right_center = physical_center(pos["right_y"], old_h)
+    pos["scale"] = scale
+    pos["left_x"] = left_gap
+    pos["right_x"] = SIDE_VIEW_TEX_W - new_w - right_gap
+    pos["left_y"] = y_from_physical_center(left_center, new_h)
+    pos["right_y"] = y_from_physical_center(right_center, new_h)
+    return normalize_side_positions(pos)
+
+
+def read_side_positions():
+    pos = dict(SIDE_POSITION_DEFAULTS)
+    try:
+        text = SIDE_POSITION_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return normalize_side_positions(pos)
+    version = 1
+    seen = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, raw = line.split("=", 1)
+        key = key.strip()
+        try:
+            value = int(raw.strip())
+        except (TypeError, ValueError):
+            continue
+        if key == "version":
+            version = value
+        elif key in pos:
+            pos[key] = value
+            seen.add(key)
+    if version < SIDE_POSITION_FORMAT_VERSION:
+        old_ph = preview_size(max(SIDE_PREVIEW_SCALE_MIN,
+                                  min(SIDE_PREVIEW_SCALE_MAX, pos["scale"])))[1]
+        span = SIDE_VIEW_TEX_H - old_ph
+
+        def convert_old(old_y):
+            if version < 2:
+                center_m = (SIDE_LEGACY_VIEW_TEX_H * 0.5 - (old_y + old_ph * 0.5)) * SIDE_VIEW_PIXEL_M
+            else:
+                center_m = ((SIDE_OLD_NORM_VIEW_TEX_H - old_ph) *
+                            (0.5 - old_y / SIDE_POS_Y_MAX)) * SIDE_VIEW_PIXEL_M
+            y = SIDE_POS_Y_MAX * (((SIDE_VIEW_TOP_M - center_m) / SIDE_VIEW_PIXEL_M -
+                                   old_ph * 0.5) / span)
+            return max(SIDE_POS_Y_PHYS_MIN, min(SIDE_POS_Y_PHYS_MAX, int(y + 0.5)))
+
+        if "left_y" in seen:
+            pos["left_y"] = convert_old(pos["left_y"])
+        if "right_y" in seen:
+            pos["right_y"] = convert_old(pos["right_y"])
+    return normalize_side_positions(pos)
+
+
+def side_positions_text(pos=None):
+    if pos is None:
+        pos = read_side_positions()
+    pos = normalize_side_positions(pos)
+    text = "".join(f"{key}={pos[key]}\n" for key in SIDE_POSITION_ORDER)
+    return text + f"version={SIDE_POSITION_FORMAT_VERSION}\n"
+
+
+def write_side_positions(pos):
+    clean = normalize_side_positions(pos)
+    _atomic_write_text(SIDE_POSITION_FILE, side_positions_text(clean), mode=0o644)
+    return clean
+
+
+def side_position_cmd(args):
+    pos = read_side_positions()
+    if not args or args[0] == "status":
+        log("Peripheral positions: " + " ".join(
+            f"{key}={pos[key]}" for key in SIDE_POSITION_ORDER))
+        return 0
+    if args[0] == "reset":
+        if len(args) != 1:
+            raise RuntimeError("usage: frame-nightvision side position reset")
+        pos = write_side_positions(SIDE_POSITION_DEFAULTS)
+    elif args[0] in ("left", "right"):
+        if len(args) != 3:
+            raise RuntimeError(
+                f"usage: frame-nightvision side position {args[0]} <x> <y>")
+        try:
+            x, y = int(args[1]), int(args[2])
+        except ValueError:
+            raise RuntimeError("position coordinates must be integers")
+        prefix = "left" if args[0] == "left" else "right"
+        pos[f"{prefix}_x"] = x
+        pos[f"{prefix}_y"] = y
+        pos = write_side_positions(pos)
+    elif args[0] == "scale":
+        if len(args) != 2:
+            raise RuntimeError("usage: frame-nightvision side position scale <percent>")
+        try:
+            scale = int(args[1])
+        except ValueError:
+            raise RuntimeError("scale must be an integer percent")
+        pos = write_side_positions(set_shared_scale(pos, scale))
+    else:
+        raise RuntimeError(
+            "usage: frame-nightvision side position [status|reset|left <x> <y>|right <x> <y>|scale <percent>]")
+    log("Peripheral positions: " + " ".join(
+        f"{key}={pos[key]}" for key in SIDE_POSITION_ORDER))
+    return 0
+
+
+def side_dropin_text():
+    return ("# Managed by frame-nightvision side-camera view and dashboard app\n"
+            "[Service]\n"
+            f'Environment="LD_PRELOAD={SIDE_HOOK}"\n')
+
+
+def side_ensure_preload(strict=True):
+    """Keep the dormant XRService hook installed permanently in user space.
+
+    The hook is inert until the side-camera viewer activates shared memory.  A
+    permanent SteamVR user-service drop-in means a later SteamVR start already
+    has the hook loaded, so enabling side cameras never needs a SteamVR reset.
+    """
+    hook_changed = False
+    runtime_ok = SIDE_HOOK.exists() and SIDE_HOOK.stat().st_size > 0
+    if not runtime_ok:
+        for src in (SIDE_HOOK_BACKUP, SIDE_HOOK_LEGACY):
+            try:
+                if not src.exists() or src.stat().st_size <= 0:
+                    continue
+                data = src.read_bytes()
+            except OSError:
+                continue
+            SIDE_HOOK.parent.mkdir(parents=True, exist_ok=True)
+            tmp = SIDE_HOOK.with_name(SIDE_HOOK.name + ".tmp")
+            with open(tmp, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, SIDE_HOOK)
+            runtime_ok = True
+            hook_changed = True
+            break
+    # Keep an app-owned backup so a partially wiped lib dir heals itself.
+    if runtime_ok:
+        try:
+            if not SIDE_HOOK_BACKUP.exists() or SIDE_HOOK_BACKUP.stat().st_size <= 0:
+                data = SIDE_HOOK.read_bytes()
+                SIDE_HOOK_BACKUP.parent.mkdir(parents=True, exist_ok=True)
+                tmp = SIDE_HOOK_BACKUP.with_name(SIDE_HOOK_BACKUP.name + ".tmp")
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(tmp, 0o755)
+                os.replace(tmp, SIDE_HOOK_BACKUP)
+                hook_changed = True
+        except OSError:
+            pass
+    if not runtime_ok:
+        if strict:
+            raise RuntimeError(
+                f"side-camera hook library not found: {SIDE_HOOK} "
+                f"(no app backup at {SIDE_HOOK_BACKUP})")
+        return False
+
+    text = side_dropin_text()
+    try:
+        old = SIDE_DROPIN.read_text(encoding="utf-8")
+    except OSError:
+        old = None
+    dropin_changed = False
+    if old != text:
+        _atomic_write_text(SIDE_DROPIN, text, mode=0o644)
+        dropin_changed = True
+    if hook_changed or dropin_changed:
+        rc, out, err = run([SYSTEMCTL, "--user", "daemon-reload"], timeout=30.0)
+        if rc != 0:
+            raise RuntimeError(f"systemctl --user daemon-reload failed: {err or out}")
+    return hook_changed or dropin_changed
+
+
+def side_viewer_status():
+    rc, out, _ = run([SYSTEMCTL, "--user", "is-active", SIDE_VIEWER_UNIT], timeout=4.0)
+    unit_state = out.strip() or "inactive"
+    rc2, pid_s, _ = run([SYSTEMCTL, "--user", "show", "-p", "MainPID", "--value",
+                         SIDE_VIEWER_UNIT], timeout=4.0)
+    try:
+        pid = int(pid_s.strip())
+    except ValueError:
+        pid = 0
+    return unit_state, pid
+
+
+def side_viewer_log_tail(lines=15):
+    try:
+        data = SIDE_VIEWER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join("    " + line for line in data[-lines:])
+    except OSError:
+        return "    (no viewer log)"
+
+
+def side_viewer_ready(unit_state, pid):
+    if unit_state != "active" or pid <= 0:
+        return False
+    h = side_shm_header()
+    return bool(h and h["magic"] == SIDE_SHM_MAGIC and h["version"] == SIDE_SHM_VERSION
+                and h["active"] and h["viewer_pid"] == pid)
+
+
+def steamvr_ui_ready():
+    """Wait for SteamVR's own dashboard UI so viewer startup cannot parent it."""
+    rc, out, _ = run([SYSTEMCTL, "--user", "is-active", "steamvr.service"], timeout=4.0)
+    if out.strip() != "active":
+        return False
+    rc, out, _ = run([PGREP, "-x", "vrdashboard"], timeout=3.0)
+    if rc != 0 or not any(x.strip().isdigit() for x in out.splitlines()):
+        return False
+    rc, out, _ = run([PGREP, "-x", "vrwebhelper"], timeout=3.0)
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.isdigit():
+            continue
+        try:
+            cgroup = Path(f"/proc/{line}/cgroup").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "/steamvr.service" in cgroup:
+            return True
+    return False
+
+
+def wait_for_steamvr_ui(timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if steamvr_ui_ready():
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def side_stop_viewer():
+    run([SYSTEMCTL, "--user", "stop", SIDE_VIEWER_UNIT], timeout=10.0)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        unit_state, _ = side_viewer_status()
+        if unit_state in ("inactive", "failed", "unknown", ""):
+            break
+        time.sleep(0.1)
+    run([SYSTEMCTL, "--user", "reset-failed", SIDE_VIEWER_UNIT], timeout=4.0)
+    side_shm_set_active(0, 0)
+
+
+def side_start_viewer():
+    if not SIDE_VIEWER.exists():
+        raise RuntimeError(f"side-camera viewer binary not found: {SIDE_VIEWER}")
+    last_err = ""
+    for _attempt in range(2):
+        unit_state, pid = side_viewer_status()
+        if side_viewer_ready(unit_state, pid):
+            return pid
+        if unit_state in ("active", "activating", "reloading"):
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                unit_state, pid = side_viewer_status()
+                if side_viewer_ready(unit_state, pid):
+                    return pid
+                if unit_state == "failed":
+                    break
+                time.sleep(0.15)
+            side_stop_viewer()
+        else:
+            run([SYSTEMCTL, "--user", "reset-failed", SIDE_VIEWER_UNIT], timeout=4.0)
+        try:
+            if SIDE_VIEWER_LOG.exists() and SIDE_VIEWER_LOG.stat().st_size > 2 * 1024 * 1024:
+                SIDE_VIEWER_LOG.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        cmd = [
+            SYSTEMD_RUN, "--user", f"--unit={SIDE_VIEWER_UNIT_NAME}", "--collect",
+            "--property=Restart=on-failure", "--property=RestartSec=2",
+            "--property=TimeoutStopSec=5", "--property=KillMode=process",
+            f"--property=StandardOutput=append:{SIDE_VIEWER_LOG}",
+            f"--property=StandardError=append:{SIDE_VIEWER_LOG}",
+            f"--setenv=HOME={HOME}",
+            str(SIDE_VIEWER),
+            "--position-file", str(SIDE_POSITION_FILE), "--fps", "30",
+        ]
+        rc, out, err = run(cmd, timeout=10.0)
+        if rc != 0:
+            last_err = f"systemd-run failed ({rc}): {err or out}"
+            continue
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            unit_state, pid = side_viewer_status()
+            if side_viewer_ready(unit_state, pid):
+                return pid
+            if unit_state in ("failed", "inactive"):
+                time.sleep(0.2)
+                unit_state, pid = side_viewer_status()
+                if side_viewer_ready(unit_state, pid):
+                    return pid
+            time.sleep(0.2)
+        last_err = f"viewer did not become ready (unit={unit_state}, pid={pid})"
+        side_stop_viewer()
+    raise RuntimeError(f"could not start side-camera viewer: {last_err}\n{side_viewer_log_tail()}")
+
+
+def side_reassert_nv():
+    """After SteamVR is (re)started while Night Vision is active, reapply it."""
+    if not nv_is_active():
+        return
+    try:
+        led_ensure_on()
+    except Exception as exc:  # noqa: BLE001
+        log(f"  side camera: LED reassert warning: {exc}")
+    try:
+        apply_night_settings()
+    except Exception as exc:  # noqa: BLE001
+        log(f"  side camera: settings reassert warning: {exc}")
+    try:
+        roomview_send(True)
+    except Exception as exc:  # noqa: BLE001
+        log(f"  side camera: Room View reassert warning: {exc}")
+    if not watchdog_unit_active():
+        try:
+            start_watchdog()
+        except Exception as exc:  # noqa: BLE001
+            log(f"  side camera: watchdog restart warning: {exc}")
+
+
+def side_on():
+    already = side_is_active()
+    state = read_side_state() if already else None
+    nv_state = read_state()
+    nv_active = bool(nv_state and nv_state.get("active"))
+
+    if already:
+        state.pop("layout_requested", None)
+        state.pop("layout_effective", None)
+        if not isinstance(state.get("config"), dict):
+            if SIDE_CONFIG_SNAPSHOT.exists():
+                state["config"] = {"path": str(CONFIG_PATH), "snapshot": SIDE_CONFIG_SNAPSHOT.name,
+                                   "sha256": sha256_file(SIDE_CONFIG_SNAPSHOT),
+                                   "size": SIDE_CONFIG_SNAPSHOT.stat().st_size}
+            elif CONFIG_PATH.exists():
+                state["config"] = save_config_snapshot_to(SIDE_CONFIG_SNAPSHOT)
+        if not isinstance(state.get("led"), dict):
+            if nv_active and isinstance(nv_state.get("led"), dict):
+                state["led"] = dict(nv_state["led"])
+            else:
+                state["led"] = led_snapshot()
+        write_side_state(state)
+        log("Side-camera view is already ON; reasserting resources.")
+    else:
+        ensure_state_dir()
+        log("Snapshotting side-camera state ...")
+        try:
+            if nv_active and isinstance(nv_state.get("config"), dict) and CONFIG_SNAPSHOT.exists():
+                config_snap = copy_config_snapshot(CONFIG_SNAPSHOT, SIDE_CONFIG_SNAPSHOT,
+                                                   nv_state["config"])
+            else:
+                config_snap = save_config_snapshot_to(SIDE_CONFIG_SNAPSHOT)
+            if nv_active and isinstance(nv_state.get("led"), dict):
+                led_orig = dict(nv_state["led"])
+            else:
+                led_orig = led_snapshot()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"could not snapshot side-camera state: {exc}")
+        state = {
+            "version": 1,
+            "active": True,
+            "started_at": now_iso(),
+            "boot_id": boot_id(),
+            "config": config_snap,
+            "led": led_orig,
+            "hook_pid": None,
+            "vrserver_pid": None,
+        }
+        write_side_state(state)
+        log(f"  config snapshot: {config_snap['sha256']}  IR LED before: {led_orig}")
+
+    try:
+        side_ensure_preload(strict=True)
+        rc, out, _ = run([SYSTEMCTL, "--user", "is-active", "steamvr.service"], timeout=4.0)
+        svc_active = out.strip() == "active"
+        need_restart = False
+        if not svc_active:
+            log("Starting SteamVR with the side-camera hook ...")
+            rc, out, err = run([SYSTEMCTL, "--user", "start", "steamvr.service"], timeout=20.0)
+            if rc != 0:
+                raise RuntimeError(f"could not start steamvr.service: {err or out}")
+        elif not side_hook_loaded():
+            log("Restarting SteamVR to load the side-camera hook ...")
+            side_stop_viewer()
+            rc, out, err = run([SYSTEMCTL, "--user", "restart", "--no-block",
+                                "steamvr.service"], timeout=10.0)
+            if rc != 0:
+                raise RuntimeError(f"could not restart steamvr.service: {err or out}")
+            need_restart = True
+        else:
+            log("Side-camera hook is already loaded in XRService.")
+
+        if not wait_for_steamvr(45.0):
+            raise RuntimeError("SteamVR did not become reachable after loading side-camera hook")
+        hook = side_wait_hook(30.0)
+        if not hook:
+            raise RuntimeError("side-camera hook did not initialize shared memory "
+                               f"(xrservice={xrservice_pids()})")
+        if need_restart or nv_active:
+            try:
+                wait_for_mailbox(15.0)
+            except Exception:  # noqa: BLE001
+                pass
+        if not wait_for_steamvr_ui(20.0):
+            log("  SteamVR dashboard UI not detected yet; starting viewer isolated.")
+        side_reassert_nv()
+        if not nv_is_active():
+            led_ensure_on()
+        else:
+            # Night Vision owns the LED, but keeping it on is shared behavior.
+            try:
+                led_ensure_on()
+            except Exception:
+                pass
+        viewer_pid = side_start_viewer()
+        h = side_shm_header() or {}
+        state = read_side_state() or state
+        state["hook_pid"] = h.get("hook_pid")
+        state["vrserver_pid"] = vrserver_pid()
+        state.pop("layout_requested", None)
+        state.pop("layout_effective", None)
+        state["last_started_at"] = now_iso()
+        state["viewer_pid"] = viewer_pid
+        state["error"] = None
+        write_side_state(state)
+        log("Side-camera view ON.")
+        log(f"  - viewer active (pid {viewer_pid}), XRService hook pid {state['hook_pid']}")
+        log(f"  - IR emitter enabled; Night Vision {'ON' if nv_is_active() else 'OFF'}")
+        log("Turn it off with: frame-nightvision side off")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        log(f"Side-camera activation failed: {exc}")
+        if not already:
+            log("Rolling back side-camera activation ...")
+            try:
+                side_stop_viewer()
+            except Exception:  # noqa: BLE001
+                pass
+            if not nv_is_active():
+                try:
+                    got = led_restore(state.get("led"))
+                    log(f"  IR emitter restored: {got}")
+                except Exception as e2:  # noqa: BLE001
+                    log(f"  IR emitter rollback warning: {e2}")
+                try:
+                    cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
+                    if cfg:
+                        wait_config_settle(quiet=0.6, timeout=4.0)
+                        digest = restore_config_snapshot(cfg.get("sha256"), cfg.get("mode"))
+                        log(f"  config restored byte-for-byte: {digest}")
+                except Exception as e2:  # noqa: BLE001
+                    log(f"  config rollback warning: {e2}")
+            try:
+                side_ensure_preload(strict=False)
+            except Exception as e2:  # noqa: BLE001
+                log(f"  side-camera preload keep warning: {e2}")
+            state["active"] = False
+            state["restored_at"] = now_iso()
+            state["failed_at"] = now_iso()
+            state["error"] = str(exc)
+            write_side_state(state)
+        raise
+
+
+def side_off():
+    state = read_side_state()
+    active = bool(state and state.get("active"))
+    errors = []
+    side_stop_viewer()
+    nv_active = nv_is_active()
+    if active:
+        if nv_active:
+            log("Night Vision is ON; leaving IR emitter, settings and config snapshot to it.")
+        else:
+            try:
+                got = led_restore(state.get("led"))
+                log(f"  IR emitter restored: {got}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"IR LED restore failed: {exc}")
+            cfg = state.get("config")
+            if isinstance(cfg, dict):
+                try:
+                    wait_config_settle(quiet=0.8, timeout=5.0)
+                    digest = restore_config_snapshot(cfg.get("sha256"), cfg.get("mode"))
+                    cfg["restored_sha256"] = digest
+                    state["config"] = cfg
+                    log(f"  Config restored byte-for-byte: sha256 {digest}")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"config restore failed: {exc}")
+                    log(f"  config restore warning: {exc}")
+        try:
+            side_ensure_preload(strict=False)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"hook preload keep failed: {exc}")
+        state["active"] = False
+        state["restored_at"] = now_iso()
+        state["restore_errors"] = errors
+        state["viewer_pid"] = 0
+        state.pop("layout_requested", None)
+        state.pop("layout_effective", None)
+        write_side_state(state)
+    else:
+        try:
+            side_ensure_preload(strict=False)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"hook preload keep failed: {exc}")
+        log("Side-camera view is already OFF.")
+    if errors:
+        log(f"Side-camera view OFF with {len(errors)} warning(s):")
+        for err in errors:
+            log(f"  - {err}")
+        return 1
+    log("Side-camera view OFF.")
+    return 0
+
+
+def side_status():
+    state = read_side_state()
+    active = bool(state and state.get("active"))
+    stale = bool(active and state.get("boot_id") and state.get("boot_id") != boot_id())
+    if stale:
+        log("Side-camera state: STALE (device rebooted while it was ON; run side off/toggle to restore)")
+    else:
+        log(f"Side-camera state: {'ON' if active else 'OFF'}")
+    if state:
+        if active:
+            log(f"  started: {state.get('started_at')}")
+            log(f"  config snapshot: {state.get('config', {}).get('sha256')}")
+            log(f"  IR LED before: {state.get('led')}")
+        else:
+            log(f"  last restored: {state.get('restored_at')}")
+    unit_state, pid = side_viewer_status()
+    log(f"  viewer unit: {unit_state}" + (f" (pid {pid})" if pid else ""))
+    h = side_shm_header()
+    if h:
+        loaded = side_hook_loaded()
+        log(f"  shared memory: magic=0x{h['magic']:08x} version={h['version']} "
+            f"active={h['active']} hook_pid={h['hook_pid']} "
+            f"viewer_pid={h['viewer_pid']} xrservice={xrservice_pids()} hook_loaded={loaded}")
+        log(f"  frame counts: left={h['cams'][0]['frame_count']} "
+            f"right={h['cams'][1]['frame_count']}")
+    else:
+        log("  shared memory: absent")
+    log(f"  Night Vision: {'ON' if nv_is_active() else 'OFF'}")
+    try:
+        ls, lb = led_read()
+        log(f"  IR LED now: led_state={ls} brightness={lb}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"  IR LED now: unavailable ({exc})")
+    log(f"  config sha256 now: {config_hash()}")
+    log(f"  dormant hook drop-in installed: {SIDE_DROPIN.exists()}")
+    pos = read_side_positions()
+    log("  peripheral positions: " + " ".join(
+        f"{key}={pos[key]}" for key in SIDE_POSITION_ORDER))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Snapshot / apply / restore SteamVR settings
+# --------------------------------------------------------------------------- #
+
+def snapshot_settings():
+    snap = {}
+    for key, typ, _ in SETTINGS:
+        snap[key] = {"type": typ, "value": vr_get(key, typ)}
+    return snap
+
+
+def snapshot_passthrough_hue(settings):
+    try:
+        return float(settings["camera.monochromeTintHue"]["value"])
+    except (KeyError, TypeError, ValueError):
+        return TARGET_HUE
+
+
+def state_target_hue(state=None):
+    if state is None:
+        state = read_state()
+    if state and state.get("active"):
+        try:
+            return float(state.get("target_hue", TARGET_HUE))
+        except (TypeError, ValueError):
+            pass
+    return TARGET_HUE
+
+
+def apply_night_settings(hue=None):
+    if hue is None:
+        hue = state_target_hue()
+    night = night_values(hue)
+    # Turn off content-aware auto tint first so the fixed passthrough hue sticks.
+    for key, typ, _ in SETTINGS:
+        vr_set(key, typ, night[key], verify=False)
+    # Read back once and retry any setting that did not take.
+    for attempt in range(2):
+        bad = []
+        for key, typ, _ in SETTINGS:
+            got = vr_get(key, typ)
+            if not values_equal(typ, got, night[key]):
+                bad.append(key)
+                vr_set(key, typ, night[key], verify=False)
+        if not bad:
+            return
+    raise RuntimeError(f"settings did not stick: {', '.join(bad)}")
+
+
+def settings_match_night(hue=None):
+    if hue is None:
+        hue = state_target_hue()
+    night = night_values(hue)
+    try:
+        for key, typ, _ in SETTINGS:
+            if not values_equal(typ, vr_get(key, typ), night[key]):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def restore_live_settings(snap):
+    errors = []
+    # Restore tint first, then content-aware tint, then boundary values.
+    order = [
+        "camera.monochromeTintHue",
+        "steamvr.contentAwareRoomviewMonochromeTint",
+        "collisionBounds.CollisionBoundsColorGammaA",
+        "camera.cameraBoundsColorGammaA",
+        "collisionBounds.CollisionBoundsGroundPerimeterOn",
+    ]
+    for key in order:
+        item = snap.get(key)
+        if not isinstance(item, dict) or "value" not in item:
+            continue
+        typ = item.get("type", dict((k, t) for k, t, _ in SETTINGS).get(key))
+        try:
+            vr_set(key, typ, item["value"], verify=True)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{key}: {exc}")
+    return errors
+
+
+# --------------------------------------------------------------------------- #
+# Watchdog unit management
+# --------------------------------------------------------------------------- #
+
+def watchdog_unit_active():
+    rc, out, _ = run([SYSTEMCTL, "--user", "is-active", WATCHDOG_UNIT], timeout=4.0)
+    return out.strip() == "active"
+
+
+def watchdog_pid():
+    try:
+        pid = int(WATCHDOG_PID.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def stop_watchdog():
+    run([SYSTEMCTL, "--user", "stop", WATCHDOG_UNIT], timeout=10.0)
+    pid = watchdog_pid()
+    if pid and pid != os.getpid():
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                break
+            for _ in range(20):
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    pid = None
+                    break
+                time.sleep(0.1)
+            if pid is None:
+                break
+    try:
+        WATCHDOG_PID.unlink(missing_ok=True)
+    except OSError:
+        pass
+    run([SYSTEMCTL, "--user", "reset-failed", WATCHDOG_UNIT], timeout=4.0)
+
+
+def start_watchdog():
+    stop_watchdog()
+    try:
+        WATCHDOG_LOG.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    script = str(Path(__file__).resolve())
+    cmd = [
+        SYSTEMD_RUN, "--user", "--unit=frame-nightvision-watchdog", "--collect",
+        "--property=Restart=on-failure", "--property=RestartSec=2",
+        "--property=TimeoutStopSec=5", "--property=KillMode=mixed",
+        f"--setenv=HOME={HOME}",
+        sys.executable, script, "--watchdog",
+    ]
+    rc, out, err = run(cmd, timeout=10.0)
+    if rc != 0:
+        raise RuntimeError(f"could not start watchdog: {err or out}")
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        if watchdog_unit_active() and watchdog_pid():
+            return True
+        time.sleep(0.1)
+    if watchdog_unit_active():
+        return True
+    raise RuntimeError("watchdog unit started but is not active")
+
+
+# --------------------------------------------------------------------------- #
+# On / off / recovery
+# --------------------------------------------------------------------------- #
+
+def save_original_snapshot():
+    if not CONFIG_PATH.exists():
+        raise RuntimeError(f"SteamVR config not found: {CONFIG_PATH}")
+    digest, size = snapshot_file(CONFIG_PATH, CONFIG_SNAPSHOT,
+                                  mode=CONFIG_PATH.stat().st_mode & 0o777)
+    return {"path": str(CONFIG_PATH), "snapshot": CONFIG_SNAPSHOT.name,
+            "sha256": digest, "size": size,
+            "mode": CONFIG_PATH.stat().st_mode & 0o777}
+
+
+def print_snapshot_summary(orig, label="original"):
+    s = orig.get("settings", {}) if isinstance(orig, dict) else {}
+    hue = s.get("camera.monochromeTintHue", {}).get("value")
+    ca = s.get("camera.cameraBoundsColorGammaA", {}).get("value")
+    ba = s.get("collisionBounds.CollisionBoundsColorGammaA", {}).get("value")
+    per = s.get("collisionBounds.CollisionBoundsGroundPerimeterOn", {}).get("value")
+    cat = s.get("steamvr.contentAwareRoomviewMonochromeTint", {}).get("value")
+    log(f"  {label}: hue={hue} contentAwareTint={cat} boundaryAlpha={ba} "
+        f"roomViewBoundaryAlpha={ca} floorPerimeter={per} "
+        f"roomView={orig.get('room_view', {}).get('enabled')} "
+        f"irLed={orig.get('led')}")
+
+
+def cmd_on():
+    if not wait_for_steamvr(30.0):
+        raise RuntimeError("SteamVR did not become reachable; is the headset awake?")
+    if not wait_for_mailbox(12.0):
+        raise RuntimeError("SteamVR mailbox on 127.0.0.1:27062 is not reachable")
+
+    state = read_state()
+    if state and state.get("active"):
+        # Already active: reassert everything without overwriting the snapshot.
+        log("Night vision is already ON; reasserting settings and watchdog.")
+        snap_hue = None
+        if isinstance(state.get("settings"), dict):
+            snap_hue = snapshot_passthrough_hue(state["settings"])
+        if state.get("version", 1) < 2 or state.get("target_hue_source") != "headset_passthrough":
+            if snap_hue is not None:
+                state["target_hue"] = snap_hue
+            state["version"] = 2
+            state["target_hue_source"] = "headset_passthrough"
+            write_state(state)
+        hue = state_target_hue(state)
+        led_ensure_on()
+        apply_night_settings(hue)
+        roomview_send(True)
+        if not watchdog_unit_active():
+            start_watchdog()
+        log(f"Night vision ON (full-screen Room View, headset passthrough hue {hue:g}).")
+        return 0
+
+    # If a previous run ended with a stale active state (e.g. reboot), clean it first.
+    if state and state.get("active") is False:
+        pass
+
+    side_state = read_side_state() if side_is_active() else None
+    side_active_at_start = bool(side_state)
+    ensure_state_dir()
+    log("Snapshotting SteamVR settings and config ...")
+    try:
+        settings = snapshot_settings()
+        if side_active_at_start and isinstance(side_state.get("config"), dict) \
+                and SIDE_CONFIG_SNAPSHOT.exists():
+            # Keep the original config snapshot taken before side-camera startup.
+            config_snap = copy_config_snapshot(SIDE_CONFIG_SNAPSHOT, CONFIG_SNAPSHOT,
+                                               side_state["config"])
+        else:
+            config_snap = save_original_snapshot()
+        rv_orig = roomview_original_state()
+        if side_active_at_start and isinstance(side_state.get("led"), dict):
+            led_orig = dict(side_state["led"])
+        else:
+            led_orig = led_snapshot()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"could not snapshot current SteamVR state: {exc}")
+
+    hue = snapshot_passthrough_hue(settings)
+    state = {
+        "version": 2,
+        "active": True,
+        "started_at": now_iso(),
+        "boot_id": boot_id(),
+        "vrserver_pid": vrserver_pid(),
+        "target_hue": hue,
+        "target_hue_source": "headset_passthrough",
+        "config": config_snap,
+        "settings": settings,
+        "room_view": {"enabled": rv_orig},
+        "led": led_orig,
+    }
+    write_state(state)
+
+    try:
+        log(f"Enabling IR emitter (was {led_orig}) ...")
+        led_ensure_on()
+        log(f"Applying headset passthrough tint (hue {hue:g}), hidden boundary settings, "
+            "and content-aware tint off ...")
+        apply_night_settings(hue)
+        log("Enabling full-screen Room View ...")
+        roomview_send(True)
+        time.sleep(0.2)
+        log("Starting watchdog ...")
+        start_watchdog()
+    except Exception as exc:  # noqa: BLE001
+        log(f"Activation failed: {exc}")
+        log("Rolling back to the snapshot ...")
+        try:
+            stop_watchdog()
+        except Exception:
+            pass
+        try:
+            if side_active_at_start:
+                log("  leaving IR emitter ON for the active side-camera view")
+            else:
+                led_restore(led_orig)
+        except Exception as e2:  # noqa: BLE001
+            log(f"  rollback LED warning: {e2}")
+        try:
+            errs = restore_live_settings(settings)
+            for e2 in errs:
+                log(f"  rollback setting warning: {e2}")
+        except Exception as e2:  # noqa: BLE001
+            log(f"  rollback settings warning: {e2}")
+        try:
+            roomview_send(rv_orig)
+        except Exception as e2:  # noqa: BLE001
+            log(f"  rollback Room View warning: {e2}")
+        wait_config_settle(quiet=0.6, timeout=4.0)
+        try:
+            restore_config_snapshot(config_snap["sha256"], config_snap.get("mode"))
+        except Exception as e2:  # noqa: BLE001
+            log(f"  rollback config warning: {e2}")
+        state["active"] = False
+        state["failed_at"] = now_iso()
+        state["error"] = str(exc)
+        write_state(state)
+        raise
+
+    log("Night vision ON.")
+    log("  - full-screen Room View from the IR tracking cameras")
+    log(f"  - monochrome tint copied from headset passthrough (hue {hue:g})")
+    log("  - IR emitter enabled")
+    log("  - boundary opacity 0, Room View boundary opacity 0, floor perimeter off")
+    log("  - watchdog active (reasserts Room View + LED + settings)")
+    log("  - original SteamVR config snapshot: " + str(CONFIG_SNAPSHOT))
+    log("Turn it off with: frame-nightvision off")
+    return 0
+
+
+def restore_everything(state, label="Night vision OFF."):
+    errors = []
+    settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
+    config_snap = state.get("config") if isinstance(state.get("config"), dict) else {}
+    rv_orig = bool(state.get("room_view", {}).get("enabled", False))
+    led_orig = state.get("led") if isinstance(state.get("led"), dict) else {}
+
+    stop_watchdog()
+    side_active = side_is_active()
+
+    # LED is independent of SteamVR; restore it unless the side-camera view
+    # still needs the IR emitter (it restores the original LED state on off).
+    if side_active:
+        log("  IR emitter left ON for the active side-camera view.")
+    else:
+        try:
+            got = led_restore(led_orig)
+            log(f"  IR emitter restored: {got}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"IR LED restore failed: {exc}")
+
+    live_ok = False
+    if vr_available():
+        live_ok = True
+        errs = restore_live_settings(settings)
+        errors.extend(errs)
+        if not errs:
+            log("  SteamVR settings restored and verified live.")
+        else:
+            for e in errs:
+                log(f"  setting restore warning: {e}")
+        try:
+            roomview_send(rv_orig)
+            log(f"  Room View restored to {'ON' if rv_orig else 'OFF'}.")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Room View restore failed: {exc}")
+        wait_config_settle(quiet=0.8, timeout=5.0)
+    else:
+        log("  SteamVR is not reachable; restoring config file and IR emitter only.")
+
+    # Restore the exact pre-activation steamvr.vrsettings file.
+    try:
+        digest = restore_config_snapshot(config_snap.get("sha256"), config_snap.get("mode"))
+        log(f"  Config restored byte-for-byte: sha256 {digest}")
+        config_snap["restored_sha256"] = digest
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"config restore failed: {exc}")
+        log(f"  config restore warning: {exc}")
+
+    state["active"] = False
+    state["restored_at"] = now_iso()
+    state["live_restored"] = live_ok
+    state["restore_errors"] = errors
+    state["config"] = config_snap
+    write_state(state)
+
+    if errors:
+        log(f"{label} restored with {len(errors)} warning(s):")
+        for e in errors:
+            log(f"  - {e}")
+        return 1
+    log(label)
+    return 0
+
+
+def cmd_off():
+    state = read_state()
+    if not state or not state.get("active"):
+        # Idempotent: make sure no stray watchdog is running for us.
+        stop_watchdog()
+        log("Night vision is already OFF.")
+        return 0
+    if state.get("boot_id") and state.get("boot_id") != boot_id():
+        log("Detected stale state from before a reboot; restoring original settings.")
+    return restore_everything(state)
+
+
+def cmd_status():
+    state = read_state()
+    active = bool(state and state.get("active"))
+    if state and active and state.get("boot_id") and state.get("boot_id") != boot_id():
+        log("Night vision state: STALE (device rebooted while it was ON; run off/toggle to restore)")
+    else:
+        log(f"Night vision state: {'ON' if active else 'OFF'}")
+    if state:
+        if active:
+            log(f"  started: {state.get('started_at')}")
+        else:
+            log(f"  last restored: {state.get('restored_at')}")
+        log(f"  watchdog unit: {'active' if watchdog_unit_active() else 'inactive'}"
+            + (f" (pid {watchdog_pid()})" if watchdog_pid() else ""))
+        if active:
+            print_snapshot_summary(state, label="snapshot to restore")
+    try:
+        ls, lb = led_read()
+        log(f"  IR LED now: led_state={ls} brightness={lb}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"  IR LED now: unavailable ({exc})")
+    if vr_available():
+        try:
+            vals = {k: vr_get(k, t) for k, t, _ in SETTINGS}
+            log("  SteamVR live now:")
+            log(f"    hue={vals['camera.monochromeTintHue']} "
+                f"contentAwareTint={vals['steamvr.contentAwareRoomviewMonochromeTint']}")
+            log(f"    boundaryAlpha={vals['collisionBounds.CollisionBoundsColorGammaA']} "
+                f"roomViewBoundaryAlpha={vals['camera.cameraBoundsColorGammaA']} "
+                f"floorPerimeter={vals['collisionBounds.CollisionBoundsGroundPerimeterOn']}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"  SteamVR live now: read failed ({exc})")
+        log(f"  Room View mode from vrserver log: "
+            f"{'ON' if roomview_current_state() else 'OFF'}")
+    else:
+        log("  SteamVR live now: not reachable")
+    log(f"  config sha256 now: {config_hash()}")
+    if state and state.get("config"):
+        log(f"  pre-activation config sha256: {state['config'].get('sha256')}")
+    if active and state.get("config"):
+        match = (config_hash() == state["config"].get("sha256"))
+        log(f"  config differs from pre-activation snapshot (expected while ON): {not match}")
+    ss = read_side_state()
+    side_active = bool(ss and ss.get("active"))
+    log(f"  side-camera view: {'ON' if side_active else 'OFF'}"
+        + (f" (viewer {side_viewer_status()[0]})" if side_active else ""))
+    return 0
+
+
+def cmd_toggle():
+    state = read_state()
+    if state and state.get("active"):
+        return cmd_off()
+    return cmd_on()
+
+
+# --------------------------------------------------------------------------- #
+# Watchdog
+# --------------------------------------------------------------------------- #
+
+def _on_sigterm(signum, frame):
+    global STOP_WATCHDOG
+    STOP_WATCHDOG = True
+
+
+def run_watchdog():
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGINT, _on_sigterm)
+    ensure_state_dir()
+    try:
+        WATCHDOG_PID.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+    logmsg = lambda m: wlog(m)
+    logmsg(f"watchdog started pid={os.getpid()}")
+    last_pid = None
+    last_settings_check = 0.0
+    last_preload_check = 0.0
+    last_preload_error = None
+    last_roomview_error = None
+    last_led_error = None
+    last_settings_error = None
+    try:
+        while not STOP_WATCHDOG:
+            state = read_state()
+            if not state or not state.get("active"):
+                logmsg("state inactive; watchdog exiting")
+                break
+            # LED reassert
+            try:
+                led_ensure_on()
+                last_led_error = None
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if msg != last_led_error:
+                    logmsg(f"LED reassert failed: {msg}")
+                    last_led_error = msg
+            # Room View reassert
+            try:
+                roomview_send(True)
+                last_roomview_error = None
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if msg != last_roomview_error:
+                    logmsg(f"Room View reassert failed: {msg}")
+                    last_roomview_error = msg
+            # Settings reassert on SteamVR restart or drift
+            pid = vrserver_pid()
+            now = time.monotonic()
+            if now - last_preload_check >= 30.0:
+                last_preload_check = now
+                try:
+                    if side_ensure_preload(strict=False):
+                        logmsg("reinstalled missing side-camera preload assets")
+                    last_preload_error = None
+                except Exception as exc:  # noqa: BLE001
+                    msg = str(exc)
+                    if msg != last_preload_error:
+                        logmsg(f"preload asset check failed: {msg}")
+                        last_preload_error = msg
+            if pid is not None:
+                if pid != last_pid:
+                    try:
+                        apply_night_settings()
+                        last_pid = pid
+                        last_settings_check = now
+                        last_settings_error = None
+                        logmsg(f"applied night settings for vrserver pid={pid}")
+                    except Exception as exc:  # noqa: BLE001
+                        msg = str(exc)
+                        if msg != last_settings_error:
+                            logmsg(f"settings apply failed: {msg}")
+                            last_settings_error = msg
+                elif now - last_settings_check >= SETTINGS_CHECK_INTERVAL:
+                    if not settings_match_night():
+                        try:
+                            apply_night_settings()
+                            logmsg(f"reasserted drifted settings for vrserver pid={pid}")
+                            last_settings_error = None
+                        except Exception as exc:  # noqa: BLE001
+                            msg = str(exc)
+                            if msg != last_settings_error:
+                                logmsg(f"settings reassert failed: {msg}")
+                                last_settings_error = msg
+                    last_settings_check = now
+            # Sleep in small increments so off can stop us promptly.
+            for _ in range(int(LOOP_INTERVAL * 10)):
+                if STOP_WATCHDOG:
+                    break
+                time.sleep(0.1)
+    finally:
+        try:
+            if WATCHDOG_PID.exists() and WATCHDOG_PID.read_text().strip() == str(os.getpid()):
+                WATCHDOG_PID.unlink(missing_ok=True)
+        except OSError:
+            pass
+        logmsg(f"watchdog stopped pid={os.getpid()}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+
+USAGE = """usage: frame-nightvision <command>
+
+Commands:
+  on       enable Night Vision (full-screen IR Room View tinted with the
+           headset passthrough color + IR LED, hidden boundary, watchdog)
+  off      stop Night Vision and restore the exact previous state/settings
+  toggle   toggle between on and off
+  status   show current state, live settings, LED and watchdog
+
+  side [status]
+           show the side-camera (upper left/right) mirror state
+  side on  enable the side-camera view; the hook preload is kept permanently
+           dormant so SteamVR does not need a restart
+  side off stop the side-camera view and restore LED/config state
+  side toggle
+           toggle the side-camera view
+  side position [status|reset|left <x> <y>|right <x> <y>|scale <percent>]
+           show, reset, move or resize the side-camera mirrors
+
+Night Vision keeps SteamVR's Chaperone System itself enabled (steamvr.disableChaperone
+is untouched) because Steam Frame draws its own walls when it is switched off;
+instead the boundary opacities are set to 0 and the floor perimeter is off.
+"""
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "--watchdog":
+        return run_watchdog()
+
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(USAGE, end="")
+        return 0 if len(argv) >= 2 and argv[1] in ("-h", "--help", "help") else 2
+
+    cmd = argv[1]
+    side_cmd = None
+    side_args = []
+    if cmd == "side":
+        if len(argv) == 2:
+            side_cmd = "status"
+        else:
+            side_cmd = argv[2]
+            side_args = argv[3:]
+        if side_cmd not in ("on", "off", "toggle", "status", "position"):
+            print(f"unknown side command: {side_cmd}\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+        if side_cmd in ("on", "off", "toggle", "status") and side_args:
+            print(f"too many arguments for side {side_cmd}\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+    else:
+        if len(argv) != 2 or cmd not in ("on", "off", "toggle", "status"):
+            if len(argv) != 2:
+                print("too many arguments\n", file=sys.stderr)
+            else:
+                print(f"unknown command: {cmd}\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+
+    is_status = (cmd == "status") or (cmd == "side" and side_cmd == "status")
+    try:
+        with Lock(timeout=3.0 if is_status else 12.0):
+            # Self-heal the permanent dormant preload owned by the Night Vision app.
+            try:
+                if side_ensure_preload(strict=False):
+                    log("Side-camera hook preload ensured.")
+            except Exception as exc:  # noqa: BLE001
+                if cmd == "side" and side_cmd == "on":
+                    raise
+                log(f"Side-camera hook preload check warning: {exc}")
+            if cmd == "status":
+                return cmd_status()
+            if cmd == "side" and side_cmd == "status":
+                return side_status()
+            if cmd == "side" and side_cmd == "position":
+                return side_position_cmd(side_args)
+            if cmd == "side":
+                # Recover stale Night Vision state before side-camera actions too.
+                state = read_state()
+                if state and state.get("active") and state.get("boot_id") \
+                        and state.get("boot_id") != boot_id():
+                    log("Night vision was active before a reboot; restoring the snapshot first.")
+                    restore_everything(state, label="Stale night vision state restored.")
+                if side_cmd == "on":
+                    return side_on()
+                if side_cmd == "off":
+                    return side_off()
+                if side_cmd == "toggle":
+                    if side_is_active():
+                        return side_off()
+                    return side_on()
+            # Recover stale state from a reboot before acting (except status).
+            state = read_state()
+            if state and state.get("active") and state.get("boot_id") \
+                    and state.get("boot_id") != boot_id():
+                log("Night vision was active before a reboot; restoring the snapshot first.")
+                rc = restore_everything(state, label="Stale night vision state restored.")
+                if cmd == "toggle":
+                    return rc  # toggling an ON state that didn't survive reboot -> OFF
+            if cmd == "on":
+                return cmd_on()
+            if cmd == "off":
+                return cmd_off()
+            return cmd_toggle()
+    except (RuntimeError, TimeoutError) as exc:
+        print(f"frame-nightvision: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

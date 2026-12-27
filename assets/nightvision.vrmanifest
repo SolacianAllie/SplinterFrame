@@ -1,0 +1,16 @@
+{
+  "source": "user",
+  "applications": [
+    {
+      "app_key": "dev.framenv.app",
+      "launch_type": "binary",
+      "binary_path_linux": "/home/steamos/.local/lib/frame-nightvision-app/frame-nightvision-panel",
+      "binary_path_linux_arm": "/home/steamos/.local/lib/frame-nightvision-app/frame-nightvision-panel",
+      "image_path": "header.png",
+      "image_path_capsule": "capsule.png",
+      "is_dashboard_overlay": true,
+      "show_overlay_in_quicklaunch": true,
+      "strings": { "en_us": { "name": "Night Vision", "description": "Room View Night Vision and side-camera controls" } }
+    }
+  ]
+}

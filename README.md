@@ -1,0 +1,134 @@
+![SplinterFrame](assets/header.png)
+
+# SplinterFrame
+
+**Turn a Valve Steam Frame into a set of "cheap" night-vision gear.**
+
+SplinterFrame enables IR Room View Night Vision and adds a curved side-camera mirror overlay using the Steam Frame's upper tracking cameras. It is named after the night-vision goggles from *Splinter Cell*.
+
+It runs entirely in user space on the Steam Frame's `steamos` account, keeps SteamVR settings backed up/restored, and does not require editing `/opt/steamvr` or `/persist`.
+
+> Unofficial community project. Not affiliated with Valve or Ubisoft.
+
+## What it does
+
+- **Night Vision / IR Room View**
+  - Switches SteamVR Room View to the Steam Frame's IR tracking cameras.
+  - Enables the scene IR emitter and applies the headset passthrough tint.
+  - Hides boundary visuals while leaving SteamVR's Chaperone System intact.
+  - Snapshots the affected SteamVR settings and restores them byte-for-byte when disabled.
+  - Runs a user-systemd watchdog while active so the mode survives SteamVR config rewrites.
+
+- **Dashboard app**
+  - Adds a **Night Vision** app to the SteamVR dashboard / quick launch.
+  - Toggles Night Vision and side cameras independently.
+  - Controls side-mirror edge inset, vertical position, and size (50–200%).
+  - No SSH required during normal use.
+
+- **Side-camera mirrors**
+  - Uses the Steam Frame's `upper_left` and `upper_right` tracking cameras (`/dev/video13`, `/dev/video9`).
+  - A dormant `LD_PRELOAD` hook in `XRService` copies frames into `/dev/shm/frame-sidecam`; SteamVR itself is untouched.
+  - A native Vulkan/OpenVR viewer renders two upright mirrors on a curved head-locked overlay.
+  - Selects the long-exposure half of the tracking camera's alternating exposure pairs.
+  - Suppresses LED PWM flicker with per-frame brightness normalization while preserving a bright, high-contrast image.
+  - Copies the live passthrough monochrome tint hue and keeps mirror positions/scale persistent.
+
+Night Vision and the side cameras can be used together or independently. Turning side cameras off does not kill SteamVR UI or dashboard helpers.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/frame-nightvision` | Python CLI/backend: Night Vision, Room View/IR LED control, config snapshots/restore, viewer management, side-mirror position state |
+| `src/frame_nightvision_panel.cpp` | C++ OpenVR dashboard panel and action bridge |
+| `src/sidecam_hook.c` | Dormant XRService V4L2 hook (`libsidecam-hook.so`) that captures upper side-camera frames |
+| `src/sidecam_shm.h` | Shared-memory layout between the hook and viewer |
+| `src/sidecam_viewer.cpp` | Vulkan curved-overlay side-camera viewer |
+| `assets/` | SteamVR app manifest, desktop entry, and generated icons |
+| `Makefile` | Build and user-space install targets |
+
+## Requirements
+
+- Valve Steam Frame running SteamVR on ARM64 Linux (`steamos` user).
+- A C/C++ toolchain: `gcc`, `g++`, `make`, `pkg-config`.
+- FreeType 2, zlib, and Vulkan development headers.
+- OpenVR headers (`openvr.h`) and `libopenvr_api.so` for building the panel and viewer. You can use the OpenVR SDK headers and the runtime library from the SteamVR installation.
+- Python 3 for the CLI.
+
+On the Steam Frame, the runtime library is typically available from SteamVR; for building, point `OPENVR_INC` at the directory containing `openvr.h` and `OPENVR_LIBDIR` at the directory containing `libopenvr_api.so`.
+
+## Build
+
+```sh
+make OPENVR_INC=/path/to/openvr/headers OPENVR_LIBDIR=/path/to/openvr/lib
+```
+
+Build outputs go to `build/`:
+
+- `frame-nightvision-panel`
+- `sidecam_viewer`
+- `libsidecam-hook.so`
+
+## Install
+
+```sh
+make install OPENVR_INC=/path/to/openvr/headers OPENVR_LIBDIR=/path/to/openvr/lib
+```
+
+This installs into the user's `~/.local` tree:
+
+- `~/.local/bin/frame-nightvision`
+- `~/.local/lib/frame-nightvision-app/frame-nightvision-panel`
+- `~/.local/lib/frame-nightvision-app/libsidecam-hook.so`
+- `~/.local/lib/frame-sidecam/sidecam_viewer`
+- `~/.local/share/frame-nightvision-app/` (manifest and icons)
+
+If `OPENVR_LIBDIR` contains `libopenvr_api.so`, it is copied next to the binaries as well. The binaries use `$ORIGIN` as an RPATH so they find it there.
+
+Register the dashboard app with SteamVR:
+
+```sh
+~/.local/lib/frame-nightvision-app/frame-nightvision-panel --register
+```
+
+The first time the side-camera feature is enabled, the CLI installs a permanent dormant `LD_PRELOAD` drop-in at:
+
+```text
+~/.config/systemd/user/steamvr.service.d/sidecam.conf
+```
+
+On a fresh install, restart SteamVR once so `XRService` starts with the hook loaded. After that, toggling side cameras on/off does not restart SteamVR.
+
+## Usage
+
+```sh
+frame-nightvision on              # enable Night Vision / IR Room View
+frame-nightvision off             # restore pre-activation state/settings
+frame-nightvision toggle
+frame-nightvision status
+
+frame-nightvision side on          # enable side-camera mirrors
+frame-nightvision side off
+frame-nightvision side toggle
+frame-nightvision side status
+
+frame-nightvision side position status
+frame-nightvision side position reset
+frame-nightvision side position left <x> <y>
+frame-nightvision side position right <x> <y>
+frame-nightvision side position scale <50-200>
+```
+
+The dashboard app exposes the same Night Vision and side-camera toggles plus mirror placement/size sliders. Settings are stored in the user's config/state directories under `~/.config/frame-sidecam` and `~/.local/state/frame-nightvision`.
+
+## Notes and limitations
+
+- **Tracking-camera shutter/anti-flicker:** the upper tracking cameras alternate long/short exposures and lack the hardware strobe/anti-flicker setup of the passthrough cameras. SplinterFrame avoids the dark exposure half and normalizes brightness per frame to suppress LED PWM flicker. Extreme PWM lighting can still leave some rolling-shutter banding.
+- **Night Vision brightness matching:** the side mirrors use a high exposure anchor and high-contrast tone curve so highlights/flares approach white while dark areas stay dark; the image is matched as closely as practical to passthrough rather than being a calibrated photometric match.
+- **Snapshots:** Night Vision and side-camera activation save the relevant SteamVR config/settings before changing them. Turning the feature off restores the saved state. If SteamVR was upgraded or settings were changed manually, review `frame-nightvision status` before toggling.
+- **IR emitter:** Night Vision turns on the scene IR illuminator. Use it responsibly and avoid pointing emitters at people's eyes or optical equipment.
+- **Platform:** built and tested for the Valve Steam Frame's ARM64 SteamVR environment and the `steamos` user account. The install paths in the manifest/desktop entry are rewritten to `$HOME` by `make install`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
