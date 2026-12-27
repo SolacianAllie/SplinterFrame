@@ -4,7 +4,7 @@
 
 **Turn a Valve Steam Frame into a set of "cheap" night-vision gear.**
 
-SplinterFrame keeps the Steam Frame's built-in IR Room View Night Vision reliably on and adds a curved side-camera mirror overlay using the Steam Frame's upper tracking cameras. Night Vision is not a new passthrough mode — the headset already has it, but often randomly kicks you out of it or refuses to enter it, so SplinterFrame keeps it consistently active. It is named after the night-vision goggles from *Splinter Cell*.
+SplinterFrame keeps the Steam Frame's built-in IR Room View Night Vision reliably on and adds a curved side-camera mirror overlay using the Steam Frame's upper tracking cameras. Night Vision is not a new passthrough mode — the headset already has it, but often randomly kicks you out of it or refuses to enter it, so SplinterFrame keeps it consistently active. If an Arcturus Vision colour passthrough module is attached, SplinterFrame also keeps SteamVR on the built-in IR camera source instead of letting the colour module take over. It is named after the night-vision goggles from *Splinter Cell*.
 
 It runs entirely in user space on the Steam Frame's `steamos` account, keeps SteamVR settings backed up/restored, and does not require editing `/opt/steamvr` or `/persist`.
 
@@ -16,8 +16,9 @@ It runs entirely in user space on the Steam Frame's `steamos` account, keeps Ste
   - Keeps the Steam Frame's existing built-in IR Room View Night Vision consistently active instead of letting it randomly drop out or fail to start.
   - Uses the built-in IR tracking cameras and scene IR emitter, and applies the headset passthrough tint.
   - Hides boundary visuals while leaving SteamVR's Chaperone System intact.
+  - **Arcturus-aware:** if an Arcturus Vision colour module is attached (detected read-only via its `led_status` sysfs `present=1` field), snapshots the current passthrough camera source selection and forces SteamVR to use the built-in IR camera source while Night Vision is active. Turning Night Vision off restores the saved source selection.
   - Snapshots the affected SteamVR settings and restores them byte-for-byte when disabled.
-  - Runs a user-systemd watchdog while active to reassert the mode after SteamVR drops it or rewrites its config.
+  - Runs a user-systemd watchdog while active to reassert the mode, settings, and built-in IR camera source after SteamVR drops it or rewrites its config.
 
 - **Dashboard app**
   - Adds a **Night Vision** app to the SteamVR dashboard / quick launch.
@@ -41,6 +42,7 @@ Night Vision and the side cameras can be used together or independently. Turning
 | --- | --- |
 | `src/frame-nightvision` | Python CLI/backend: Night Vision, Room View/IR LED control, config snapshots/restore, viewer management, side-mirror position state |
 | `src/frame_nightvision_panel.cpp` | C++ OpenVR dashboard panel and action bridge |
+| `src/frame-nightvision-camera-source.cpp` | Guarded helper that switches SteamVR's private passthrough camera source for Arcturus-equipped headsets |
 | `src/sidecam_hook.c` | Dormant XRService V4L2 hook (`libsidecam-hook.so`) that captures upper side-camera frames |
 | `src/sidecam_shm.h` | Shared-memory layout between the hook and viewer |
 | `src/sidecam_viewer.cpp` | Vulkan curved-overlay side-camera viewer |
@@ -66,6 +68,7 @@ make OPENVR_INC=/path/to/openvr/headers OPENVR_LIBDIR=/path/to/openvr/lib
 Build outputs go to `build/`:
 
 - `frame-nightvision-panel`
+- `frame-nightvision-camera-source`
 - `sidecam_viewer`
 - `libsidecam-hook.so`
 
@@ -79,6 +82,7 @@ This installs into the user's `~/.local` tree:
 
 - `~/.local/bin/frame-nightvision`
 - `~/.local/lib/frame-nightvision-app/frame-nightvision-panel`
+- `~/.local/lib/frame-nightvision-app/frame-nightvision-camera-source`
 - `~/.local/lib/frame-nightvision-app/libsidecam-hook.so`
 - `~/.local/lib/frame-sidecam/sidecam_viewer`
 - `~/.local/share/frame-nightvision-app/` (manifest and icons)
@@ -125,7 +129,8 @@ The dashboard app exposes the same Night Vision and side-camera toggles plus mir
 
 - **Tracking-camera shutter/anti-flicker:** the upper tracking cameras alternate long/short exposures and lack the hardware strobe/anti-flicker setup of the passthrough cameras. SplinterFrame avoids the dark exposure half and normalizes brightness per frame to suppress LED PWM flicker. Extreme PWM lighting can still leave some rolling-shutter banding.
 - **Night Vision brightness matching:** the side mirrors use a high exposure anchor and high-contrast tone curve so highlights/flares approach white while dark areas stay dark; the image is matched as closely as practical to passthrough rather than being a calibrated photometric match.
-- **Snapshots:** Night Vision and side-camera activation save the relevant SteamVR config/settings before changing them. Turning the feature off restores the saved state. If SteamVR was upgraded or settings were changed manually, review `frame-nightvision status` before toggling.
+- **Arcturus Vision module:** SteamVR has no public API for choosing between the Arcturus colour feed and the Frame's built-in IR feed. SplinterFrame detects the module through sysfs without opening camera devices, then uses a small helper with SteamVR's private `IVRCameraPassthroughInternal_001` interface to flip only the RGB-source byte while Night Vision is active. The helper verifies the SteamVR `GetConfig`/`SetConfig` method code before calling it; if a SteamVR update changes that interface, it refuses to call it and `frame-nightvision status` reports the error. Night Vision still works in that case, but Arcturus colour may take over. The non-Arcturus path is tested on a Steam Frame; the Arcturus switching path should be verified on a module-equipped headset. Do not run another camera-source switcher (such as frame-autopass in automatic mode) alongside Night Vision, or the tools may fight over the source.
+- **Snapshots:** Night Vision and side-camera activation save the relevant SteamVR config/settings and Arcturus camera-source selection before changing them. Turning the feature off restores the saved state. If SteamVR was upgraded or settings were changed manually, review `frame-nightvision status` before toggling.
 - **IR emitter:** Night Vision turns on the scene IR illuminator. Use it responsibly and avoid pointing emitters at people's eyes or optical equipment.
 - **Platform:** built and tested for the Valve Steam Frame's ARM64 SteamVR environment and the `steamos` user account. The install paths in the manifest/desktop entry are rewritten to `$HOME` by `make install`.
 

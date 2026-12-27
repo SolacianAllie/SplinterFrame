@@ -3,10 +3,14 @@
 
 Night Vision turns on full-screen Room View (from the IR tracking cameras),
 the IR emitter, the headset's existing monochrome passthrough tint, and
-invisible boundary settings.  A user-systemd watchdog reasserts the state
+invisible boundary settings.  If an Arcturus Vision colour module is
+attached, Night Vision also snapshots the current passthrough camera source
+and forces SteamVR to the built-in IR camera source until it is turned off.
+A user-systemd watchdog reasserts the state, settings, and IR camera source
 while Night Vision is on.  Turning it off stops the watchdog, restores the
-live SteamVR settings / Room View / IR LED state that were present before
-activation, and restores the original steamvr.vrsettings file byte-for-byte.
+live SteamVR settings / Room View / IR LED / camera source state that were
+present before activation, and restores the original steamvr.vrsettings file
+byte-for-byte.
 
 The side-camera view copies the headset's upper-left / upper-right tracking
 camera frames out of XRService via an inert LD_PRELOAD hook and renders a
@@ -85,6 +89,11 @@ CONFIG_PATH = HOME / ".config/openvr/config/steamvr.vrsettings"
 VR_LOG_DIR = HOME / ".local/share/Steam/logs"
 VR_LOG = VR_LOG_DIR / "vrserver.txt"
 VRCmd = "/opt/steamvr/bin/linuxarm64/vrcmd"
+CAMERA_SOURCE_HELPER = HOME / ".local/lib/frame-nightvision-app/frame-nightvision-camera-source"
+ARCTURUS_LED_STATUS = Path("/sys/bus/i2c/devices/0-001a/led_status")
+ARCTURUS_I2C_DIR = Path("/sys/bus/i2c/devices")
+VR_CAMERA_STATE_SIZE = 0x6200
+VR_CAMERA_CONFIG_KEYS = ("enabled", "stereo", "rgb", "disable_devignetting", "sharpening")
 LED_DIR = Path("/sys/class/leds/mp3317-scene-illum-ir")
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
@@ -1347,6 +1356,280 @@ def side_status():
 
 
 # --------------------------------------------------------------------------- #
+# Arcturus Vision awareness
+# --------------------------------------------------------------------------- #
+
+def camera_config_valid(cfg):
+    if not isinstance(cfg, dict):
+        return False
+    for key in VR_CAMERA_CONFIG_KEYS:
+        value = cfg.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (0, 1):
+            return False
+    return True
+
+
+def parse_camera_reply(text):
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None, False
+    if not isinstance(data, dict):
+        return None, False
+    cfg = {key: data.get(key) for key in VR_CAMERA_CONFIG_KEYS}
+    if not camera_config_valid(cfg):
+        return None, False
+    return cfg, bool(data.get("changed", False))
+
+
+def camera_config_values(cfg):
+    return [int(cfg[key]) for key in VR_CAMERA_CONFIG_KEYS]
+
+
+def read_arcturus_status():
+    """Return (present, info) for the non-invasive arcimx616 sysfs status."""
+    path = ARCTURUS_LED_STATUS
+    if not path.exists():
+        try:
+            candidates = sorted(ARCTURUS_I2C_DIR.glob("*/led_status"))
+        except OSError:
+            candidates = []
+        if not candidates:
+            return False, {"path": str(path)}
+        path = candidates[0]
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False, {"path": str(path)}
+    fields = {}
+    for token in text.split():
+        if "=" in token:
+            key, _, value = token.partition("=")
+            fields[key] = value
+    info = {"path": str(path)}
+    for key in ("present", "powered", "effect", "last_error", "override"):
+        if key in fields:
+            info[key] = fields[key]
+    return fields.get("present") == "1", info
+
+
+def arcturus_present():
+    return read_arcturus_status()[0]
+
+
+def camera_source_helper(args, timeout=6.0):
+    if not CAMERA_SOURCE_HELPER.exists():
+        return 127, "", f"helper not found: {CAMERA_SOURCE_HELPER}"
+    return run([str(CAMERA_SOURCE_HELPER), *args], timeout=timeout)
+
+
+def camera_source_get():
+    rc, out, err = camera_source_helper(["get"])
+    if rc != 0:
+        return None, err or out or f"helper exited with status {rc}"
+    cfg, _ = parse_camera_reply(out)
+    if cfg is None:
+        return None, "camera helper returned invalid config"
+    return cfg, None
+
+
+def camera_source_force_ir():
+    rc, out, err = camera_source_helper(["force-ir"])
+    if rc == 0:
+        cfg, changed = parse_camera_reply(out)
+        if cfg is None:
+            return None, False, False, "camera helper returned invalid config"
+        return cfg, changed, False, None
+    return None, False, rc == 3, err or out or f"helper exited with status {rc}"
+
+
+def camera_source_restore(original):
+    args = ["restore", *[str(value) for value in camera_config_values(original)]]
+    rc, out, err = camera_source_helper(args)
+    if rc == 0:
+        cfg, changed = parse_camera_reply(out)
+        if cfg is None:
+            return None, False, False, "camera helper returned invalid config"
+        return cfg, changed, False, None
+    return None, False, rc == 3, err or out or f"helper exited with status {rc}"
+
+
+def passive_camera_config():
+    """Read SteamVR's VR_CameraPassthroughState tmpfs file if present."""
+    try:
+        entries = list(os.scandir("/dev/shm"))
+    except OSError:
+        return None
+    need = 2 + len(VR_CAMERA_CONFIG_KEYS)
+    for entry in entries:
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_size != VR_CAMERA_STATE_SIZE:
+                continue
+            with open(entry.path, "rb") as f:
+                raw = f.read(need)
+        except OSError:
+            continue
+        if len(raw) != need:
+            continue
+        cfg = {key: raw[index + 2] for index, key in enumerate(VR_CAMERA_CONFIG_KEYS)}
+        if camera_config_valid(cfg):
+            return cfg
+    return None
+
+
+def arcturus_state_parts(state):
+    arc = state.get("arcturus")
+    if not isinstance(arc, dict):
+        arc = {"present": False, "camera_source": {}}
+        state["arcturus"] = arc
+    cs = arc.get("camera_source")
+    if not isinstance(cs, dict):
+        cs = {}
+        arc["camera_source"] = cs
+    return arc, cs
+
+
+def snapshot_arcturus_camera_source():
+    present, info = read_arcturus_status()
+    now = now_iso()
+    arc = {"present": present, "checked_at": now, "module": info, "camera_source": {}}
+    if not present:
+        return arc
+    cs = arc["camera_source"]
+    cs["status"] = "detected"
+    cs["checked_at"] = now
+    cfg, err = camera_source_get()
+    if cfg is None:
+        cs["status"] = "snapshot_failed"
+        cs["last_error"] = err
+        return arc
+    cs["original"] = cfg
+    cs["original_snapshot_at"] = now
+    cs["current"] = cfg
+    cs["initial_source"] = "built-in_ir" if cfg["rgb"] == 0 else "arcturus_colour"
+    cs["status"] = "snapshotted"
+    return arc
+
+
+def ensure_arcturus_original(arc, cs):
+    original = cs.get("original")
+    if camera_config_valid(original):
+        return original, None
+    cfg, err = camera_source_get()
+    if cfg is None:
+        return None, err or "could not read camera source"
+    cs["original"] = cfg
+    cs["original_snapshot_at"] = now_iso()
+    cs["current"] = cfg
+    cs["initial_source"] = "built-in_ir" if cfg["rgb"] == 0 else "arcturus_colour"
+    return cfg, None
+
+
+def force_arcturus_ir(state, attempts=1, delay=0.4):
+    """Keep SteamVR on the built-in IR camera when Arcturus is attached.
+
+    Returns (ok, source_changed, message, state_dirty).  It snapshots the
+    pre-activation camera config before its first write and only writes while
+    SteamVR reports the passthrough camera source enabled.
+    """
+    arc, cs = arcturus_state_parts(state)
+
+    def signature():
+        return (
+            arc.get("present"), arc.get("module"),
+            cs.get("original"), cs.get("current"), cs.get("force_applied"),
+            cs.get("forced_ir"), cs.get("status"), cs.get("last_error"),
+        )
+
+    old_sig = signature()
+    present, info = read_arcturus_status()
+    arc["present"] = present
+    arc["checked_at"] = now_iso()
+    arc["module"] = info
+    if not present:
+        return False, False, "Arcturus module not detected", old_sig != signature()
+
+    original, snap_err = ensure_arcturus_original(arc, cs)
+    if original is None:
+        cs["status"] = "snapshot_failed"
+        cs["last_error"] = snap_err
+        cs["checked_at"] = now_iso()
+        return (False, False, f"could not snapshot Arcturus camera source: {snap_err}",
+                old_sig != signature())
+
+    previous = cs.get("current")
+    last_error = None
+    for attempt in range(max(1, attempts)):
+        cfg, helper_changed, disabled, err = camera_source_force_ir()
+        if cfg is not None:
+            if cfg.get("rgb") != 0:
+                last_error = "camera source did not switch to built-in IR"
+                cs["status"] = "error"
+                cs["last_error"] = last_error
+                cs["checked_at"] = now_iso()
+                break
+            changed = bool(helper_changed or (previous is not None and previous != cfg))
+            cs["current"] = cfg
+            cs["force_applied"] = True
+            cs["forced_ir"] = True
+            cs["status"] = "forced_ir"
+            cs["checked_at"] = now_iso()
+            cs["last_error"] = None
+            if changed or not cs.get("last_forced_at"):
+                cs["last_forced_at"] = now_iso()
+            return True, changed, "built-in IR camera source selected", old_sig != signature()
+        last_error = err or "could not select built-in IR camera source"
+        cs["status"] = "camera_disabled" if disabled else "error"
+        cs["last_error"] = last_error
+        cs["checked_at"] = now_iso()
+        if disabled and attempt + 1 < max(1, attempts):
+            time.sleep(delay)
+            continue
+        break
+    return False, False, last_error, old_sig != signature()
+
+
+def restore_arcturus_camera_source(state):
+    """Restore the camera source snapshot taken before Night Vision started."""
+    arc, cs = arcturus_state_parts(state)
+    original = cs.get("original")
+    if not camera_config_valid(original) or not cs.get("force_applied"):
+        return [], None
+    present, info = read_arcturus_status()
+    arc["present"] = present
+    arc["checked_at"] = now_iso()
+    arc["module"] = info
+    now = now_iso()
+    if not present:
+        cs["force_applied"] = False
+        cs["forced_ir"] = False
+        cs["restore_status"] = "skipped_module_absent"
+        cs["restored_at"] = now
+        cs["restore_error"] = None
+        return [], ("Arcturus module no longer attached; leaving the built-in IR "
+                    "passthrough camera source selected")
+    cfg, changed, disabled, err = camera_source_restore(original)
+    if cfg is not None:
+        cs["current"] = cfg
+        cs["force_applied"] = False
+        cs["forced_ir"] = False
+        cs["restore_status"] = "restored"
+        cs["restore_changed"] = bool(changed)
+        cs["restored_at"] = now
+        cs["restore_error"] = None
+        source = "built-in IR" if cfg.get("rgb") == 0 else "Arcturus colour (RGB)"
+        verb = "restored to" if changed else "already at"
+        return [], f"Arcturus passthrough camera source {verb} pre-activation setting ({source})"
+    msg = err or "camera source restore failed"
+    cs["restore_status"] = "camera_disabled" if disabled else "failed"
+    cs["restored_at"] = now
+    cs["restore_error"] = msg
+    return [f"Arcturus camera source restore failed: {msg}"], None
+
+
+# --------------------------------------------------------------------------- #
 # Snapshot / apply / restore SteamVR settings
 # --------------------------------------------------------------------------- #
 
@@ -1550,6 +1833,18 @@ def cmd_on():
         led_ensure_on()
         apply_night_settings(hue)
         roomview_send(True)
+        if arcturus_present():
+            ok, source_changed, arc_msg, arc_dirty = force_arcturus_ir(
+                state, attempts=3, delay=0.35)
+            if ok:
+                if source_changed:
+                    log("Arcturus Vision module: forced built-in IR passthrough camera source.")
+                else:
+                    log("Arcturus Vision module: built-in IR passthrough camera source verified.")
+            else:
+                log(f"Warning: built-in IR camera source for Arcturus is not active yet: {arc_msg}")
+            if arc_dirty:
+                write_state(state)
         if not watchdog_unit_active():
             start_watchdog()
         log(f"Night vision ON (full-screen Room View, headset passthrough hue {hue:g}).")
@@ -1577,6 +1872,7 @@ def cmd_on():
             led_orig = dict(side_state["led"])
         else:
             led_orig = led_snapshot()
+        arc_state = snapshot_arcturus_camera_source()
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"could not snapshot current SteamVR state: {exc}")
 
@@ -1593,8 +1889,19 @@ def cmd_on():
         "settings": settings,
         "room_view": {"enabled": rv_orig},
         "led": led_orig,
+        "arcturus": arc_state,
     }
     write_state(state)
+
+    if arc_state.get("present"):
+        arc_cs = arc_state.get("camera_source", {})
+        arc_orig = arc_cs.get("original")
+        if camera_config_valid(arc_orig):
+            src = "built-in IR" if arc_orig["rgb"] == 0 else "Arcturus colour (RGB)"
+            log(f"Detected Arcturus Vision module (current passthrough source: {src}).")
+        else:
+            log("Detected Arcturus Vision module, but camera source snapshot is not "
+                f"available yet: {arc_cs.get('last_error')}")
 
     try:
         log(f"Enabling IR emitter (was {led_orig}) ...")
@@ -1605,6 +1912,18 @@ def cmd_on():
         log("Enabling full-screen Room View ...")
         roomview_send(True)
         time.sleep(0.2)
+        if arcturus_present():
+            ok, source_changed, arc_msg, arc_dirty = force_arcturus_ir(
+                state, attempts=3, delay=0.35)
+            if ok:
+                if source_changed:
+                    log("Arcturus Vision module: forced built-in IR passthrough camera source.")
+                else:
+                    log("Arcturus Vision module: built-in IR passthrough camera source verified.")
+            else:
+                log(f"Warning: built-in IR camera source for Arcturus is not active yet: {arc_msg}")
+            if arc_dirty:
+                write_state(state)
         log("Starting watchdog ...")
         start_watchdog()
     except Exception as exc:  # noqa: BLE001
@@ -1627,6 +1946,14 @@ def cmd_on():
                 log(f"  rollback setting warning: {e2}")
         except Exception as e2:  # noqa: BLE001
             log(f"  rollback settings warning: {e2}")
+        try:
+            arc_errs, arc_msg = restore_arcturus_camera_source(state)
+            for e2 in arc_errs:
+                log(f"  rollback Arcturus camera warning: {e2}")
+            if arc_msg:
+                log(f"  rollback Arcturus camera: {arc_msg}")
+        except Exception as e2:  # noqa: BLE001
+            log(f"  rollback Arcturus camera warning: {e2}")
         try:
             roomview_send(rv_orig)
         except Exception as e2:  # noqa: BLE001
@@ -1685,6 +2012,16 @@ def restore_everything(state, label="Night vision OFF."):
             for e in errs:
                 log(f"  setting restore warning: {e}")
         try:
+            arc_errs, arc_msg = restore_arcturus_camera_source(state)
+        except Exception as exc:  # noqa: BLE001
+            arc_errs = [f"Arcturus camera source restore failed: {exc}"]
+            arc_msg = None
+        for e in arc_errs:
+            errors.append(e)
+            log(f"  camera source restore warning: {e}")
+        if arc_msg:
+            log(f"  {arc_msg}.")
+        try:
             roomview_send(rv_orig)
             log(f"  Room View restored to {'ON' if rv_orig else 'OFF'}.")
         except Exception as exc:  # noqa: BLE001
@@ -1692,6 +2029,12 @@ def restore_everything(state, label="Night vision OFF."):
         wait_config_settle(quiet=0.8, timeout=5.0)
     else:
         log("  SteamVR is not reachable; restoring config file and IR emitter only.")
+        if isinstance(state.get("arcturus"), dict):
+            arc_cs = state["arcturus"].get("camera_source")
+            if isinstance(arc_cs, dict) and arc_cs.get("force_applied"):
+                arc_cs["restore_status"] = "skipped_steamvr_unreachable"
+                arc_cs["restore_error"] = "SteamVR not reachable"
+                log("  Arcturus camera source restore skipped: SteamVR not reachable.")
 
     # Restore the exact pre-activation steamvr.vrsettings file.
     try:
@@ -1766,6 +2109,31 @@ def cmd_status():
             f"{'ON' if roomview_current_state() else 'OFF'}")
     else:
         log("  SteamVR live now: not reachable")
+    arc_present, _arc_info = read_arcturus_status()
+    log(f"  Arcturus module: {'detected' if arc_present else 'not detected'}")
+    if arc_present:
+        arc_cfg, arc_err = camera_source_get()
+        if arc_cfg is not None:
+            arc_src = "built-in IR" if arc_cfg["rgb"] == 0 else "Arcturus colour (RGB)"
+            log(f"  passthrough camera source: {arc_src} "
+                f"(enabled={arc_cfg['enabled']}, stereo={arc_cfg['stereo']})")
+        else:
+            log(f"  passthrough camera source: unavailable ({arc_err})")
+        if active and state:
+            arc_cs = (state.get("arcturus") or {}).get("camera_source") or {}
+            if isinstance(arc_cs, dict):
+                if arc_cs.get("last_error") and not arc_cs.get("forced_ir"):
+                    log(f"  Arcturus camera forcing: error ({arc_cs['last_error']})")
+                elif arc_cs.get("force_applied") and arc_cs.get("forced_ir"):
+                    arc_orig = arc_cs.get("original")
+                    orig_txt = (f" rgb={arc_orig['rgb']}"
+                                if camera_config_valid(arc_orig) else "")
+                    log(f"  Arcturus camera forcing: built-in IR active "
+                        f"(pre-activation snapshot{orig_txt})")
+    elif active and state:
+        arc_cs = (state.get("arcturus") or {}).get("camera_source") or {}
+        if isinstance(arc_cs, dict) and arc_cs.get("force_applied"):
+            log("  Arcturus camera forcing: module no longer detected")
     log(f"  config sha256 now: {config_hash()}")
     if state and state.get("config"):
         log(f"  pre-activation config sha256: {state['config'].get('sha256')}")
@@ -1812,6 +2180,7 @@ def run_watchdog():
     last_roomview_error = None
     last_led_error = None
     last_settings_error = None
+    last_arcturus_error = None
     try:
         while not STOP_WATCHDOG:
             state = read_state()
@@ -1839,6 +2208,43 @@ def run_watchdog():
             # Settings reassert on SteamVR restart or drift
             pid = vrserver_pid()
             now = time.monotonic()
+            # Arcturus awareness: keep the built-in IR camera source selected.
+            try:
+                arc_present, _arc_info = read_arcturus_status()
+                if arc_present:
+                    passive = passive_camera_config()
+                    need_force = passive is None or (
+                        passive.get("enabled") == 1 and passive.get("rgb") == 1)
+                    if need_force:
+                        ok, source_changed, arc_msg, arc_dirty = force_arcturus_ir(
+                            state, attempts=1)
+                        if ok:
+                            if arc_dirty:
+                                write_state(state)
+                            if source_changed:
+                                logmsg("reasserted built-in IR passthrough camera source "
+                                       "(Arcturus module)")
+                            last_arcturus_error = None
+                        else:
+                            if arc_dirty:
+                                write_state(state)
+                            if arc_msg != last_arcturus_error:
+                                logmsg(f"Arcturus IR camera source reassert failed: {arc_msg}")
+                                last_arcturus_error = arc_msg
+                    else:
+                        last_arcturus_error = None
+                else:
+                    arc = state.get("arcturus")
+                    if isinstance(arc, dict) and arc.get("present"):
+                        arc["present"] = False
+                        arc["checked_at"] = now_iso()
+                        write_state(state)
+                    last_arcturus_error = None
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if msg != last_arcturus_error:
+                    logmsg(f"Arcturus camera source check failed: {msg}")
+                    last_arcturus_error = msg
             if now - last_preload_check >= 30.0:
                 last_preload_check = now
                 try:
@@ -1916,6 +2322,9 @@ Commands:
 Night Vision keeps SteamVR's Chaperone System itself enabled (steamvr.disableChaperone
 is untouched) because Steam Frame draws its own walls when it is switched off;
 instead the boundary opacities are set to 0 and the floor perimeter is off.
+
+If an Arcturus Vision colour module is attached, Night Vision keeps SteamVR on
+the built-in IR camera source while active and restores the saved source on off.
 """
 
 

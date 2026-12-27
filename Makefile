@@ -26,7 +26,8 @@ SIDECAMLIB := $(PREFIX)/lib/frame-sidecam
 
 .PHONY: all clean install
 
-all: $(BUILD_DIR)/frame-nightvision-panel $(BUILD_DIR)/sidecam_viewer $(BUILD_DIR)/libsidecam-hook.so
+all: $(BUILD_DIR)/frame-nightvision-panel $(BUILD_DIR)/frame-nightvision-camera-source \
+	$(BUILD_DIR)/sidecam_viewer $(BUILD_DIR)/libsidecam-hook.so
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -34,6 +35,9 @@ $(BUILD_DIR):
 $(BUILD_DIR)/frame-nightvision-panel: src/frame_nightvision_panel.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(FREETYPE_ZLIB_CFLAGS) $< -o $@ \
 		$(FREETYPE_ZLIB_LIBS) -lvulkan -lpthread $(LDFLAGS) $(OPENVR_LIBS) $(RPATH_ORIGIN)
+
+$(BUILD_DIR)/frame-nightvision-camera-source: src/frame-nightvision-camera-source.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $< -o $@ $(LDFLAGS) $(OPENVR_LIBS) $(RPATH_ORIGIN)
 
 $(BUILD_DIR)/sidecam_viewer: src/sidecam_viewer.cpp src/sidecam_shm.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $< -o $@ \
@@ -47,6 +51,7 @@ install: all
 		$(DESTDIR)$(APPSHARE) $(DESTDIR)$(PREFIX)/share/applications
 	install -m 0755 src/frame-nightvision $(DESTDIR)$(BINDIR)/frame-nightvision
 	install -m 0755 $(BUILD_DIR)/frame-nightvision-panel $(DESTDIR)$(APPLIB)/frame-nightvision-panel
+	install -m 0755 $(BUILD_DIR)/frame-nightvision-camera-source $(DESTDIR)$(APPLIB)/frame-nightvision-camera-source
 	install -m 0755 $(BUILD_DIR)/libsidecam-hook.so $(DESTDIR)$(APPLIB)/libsidecam-hook.so
 	install -m 0755 $(BUILD_DIR)/libsidecam-hook.so $(DESTDIR)$(APPSHARE)/libsidecam-hook.so
 	install -m 0755 $(BUILD_DIR)/sidecam_viewer $(DESTDIR)$(SIDECAMLIB)/sidecam_viewer
