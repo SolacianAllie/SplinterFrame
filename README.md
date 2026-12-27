@@ -4,7 +4,7 @@
 
 **Turn a Valve Steam Frame into a set of "cheap" night-vision gear.**
 
-SplinterFrame enables IR Room View Night Vision and adds a curved side-camera mirror overlay using the Steam Frame's upper tracking cameras. It is named after the night-vision goggles from *Splinter Cell*.
+SplinterFrame keeps the Steam Frame's built-in IR Room View Night Vision reliably on and adds a curved side-camera mirror overlay using the Steam Frame's upper tracking cameras. Night Vision is not a new passthrough mode — the headset already has it, but often randomly kicks you out of it or refuses to enter it, so SplinterFrame keeps it consistently active. It is named after the night-vision goggles from *Splinter Cell*.
 
 It runs entirely in user space on the Steam Frame's `steamos` account, keeps SteamVR settings backed up/restored, and does not require editing `/opt/steamvr` or `/persist`.
 
@@ -13,11 +13,11 @@ It runs entirely in user space on the Steam Frame's `steamos` account, keeps Ste
 ## What it does
 
 - **Night Vision / IR Room View**
-  - Switches SteamVR Room View to the Steam Frame's IR tracking cameras.
-  - Enables the scene IR emitter and applies the headset passthrough tint.
+  - Keeps the Steam Frame's existing built-in IR Room View Night Vision consistently active instead of letting it randomly drop out or fail to start.
+  - Uses the built-in IR tracking cameras and scene IR emitter, and applies the headset passthrough tint.
   - Hides boundary visuals while leaving SteamVR's Chaperone System intact.
   - Snapshots the affected SteamVR settings and restores them byte-for-byte when disabled.
-  - Runs a user-systemd watchdog while active so the mode survives SteamVR config rewrites.
+  - Runs a user-systemd watchdog while active to reassert the mode after SteamVR drops it or rewrites its config.
 
 - **Dashboard app**
   - Adds a **Night Vision** app to the SteamVR dashboard / quick launch.
