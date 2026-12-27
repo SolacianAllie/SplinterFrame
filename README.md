@@ -134,6 +134,10 @@ The dashboard app exposes the same Night Vision and side-camera toggles plus mir
 - **IR emitter:** Night Vision turns on the scene IR illuminator. Use it responsibly and avoid pointing emitters at people's eyes or optical equipment.
 - **Platform:** built and tested for the Valve Steam Frame's ARM64 SteamVR environment and the `steamos` user account. The install paths in the manifest/desktop entry are rewritten to `$HOME` by `make install`.
 
+## AI assistance
+
+Reverse engineering of SteamVR interfaces and headset behavior was handled entirely by AI. The code is AI-assisted, with human supervision.
+
 ## License
 
 SplinterFrame is free software licensed under the **GNU General Public License, version 3 or later** (`GPL-3.0-or-later`) — see [LICENSE](LICENSE).
