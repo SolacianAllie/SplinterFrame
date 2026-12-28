@@ -2269,6 +2269,235 @@ static std::string truncate_for_footer(const std::string &s, int px) {
     return s.substr(0, max_chars - 3) + "...";
 }
 
+// When the room is dark enough that the IR floods cannot illuminate tracking
+// features, the HMD drops to a rotation-only IMU fallback and SteamVR switches
+// to a dummy chaperone universe. The dashboard's overlay transform then stops
+// tracking the user, so the System menu vanishes even though the scene remains
+// visible. While Night Vision or the side-camera mirrors are active, head-lock
+// SteamVR's own system UI overlay for the duration of the fallback, then hand
+// it back normally once tracking recovers.
+struct FallbackDashboardLock {
+    bool active = false;
+    vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid;
+    vr::VROverlayTransformType saved_type = vr::VROverlayTransform_Invalid;
+    vr::ETrackingUniverseOrigin saved_origin = vr::TrackingUniverseStanding;
+    vr::TrackedDeviceIndex_t saved_device = vr::k_unTrackedDeviceIndexInvalid;
+    vr::HmdMatrix34_t saved_mat{};
+    vr::HmdMatrix34_t head_relative{};
+    std::chrono::steady_clock::time_point last_check{};
+    std::chrono::steady_clock::time_point last_reassert{};
+    std::chrono::steady_clock::time_point last_heal{};
+    bool write_error_logged = false;
+};
+
+static vr::HmdMatrix34_t fallback_head_relative_pose() {
+    vr::HmdMatrix34_t m{};
+    m.m[0][0] = 1.0f;
+    m.m[1][1] = 1.0f;
+    m.m[2][2] = 1.0f;
+    // Centered comfortably in front of the eyes. system.systemui is a tall
+    // 1860x2048 overlay, so keep it far enough away to fit inside the view.
+    m.m[1][3] = -0.06f;
+    m.m[2][3] = -1.35f;
+    return m;
+}
+
+static bool matrices_close(const vr::HmdMatrix34_t &a, const vr::HmdMatrix34_t &b) {
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 4; col++) {
+            if (std::fabs(a.m[row][col] - b.m[row][col]) > 1e-4f) return false;
+        }
+    }
+    return true;
+}
+
+static vr::HmdMatrix34_t multiply_hmd_pose(const vr::HmdMatrix34_t &a, const vr::HmdMatrix34_t &b) {
+    vr::HmdMatrix34_t r{};
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+            r.m[row][col] = a.m[row][0] * b.m[0][col] + a.m[row][1] * b.m[1][col] +
+                            a.m[row][2] * b.m[2][col];
+        }
+        r.m[row][3] = a.m[row][0] * b.m[0][3] + a.m[row][1] * b.m[1][3] +
+                      a.m[row][2] * b.m[2][3] + a.m[row][3];
+    }
+    return r;
+}
+
+static bool hmd_in_rotation_only_fallback() {
+    vr::TrackedDevicePose_t pose{};
+    vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.0f, &pose, 1);
+    return pose.eTrackingResult == vr::TrackingResult_Fallback_RotationOnly;
+}
+
+static bool dashboard_transform_is_ours(FallbackDashboardLock &lock) {
+    vr::VROverlayTransformType type = vr::VROverlayTransform_Invalid;
+    if (vr::VROverlay()->GetOverlayTransformType(lock.overlay, &type) != vr::VROverlayError_None)
+        return false;
+    if (type != vr::VROverlayTransform_TrackedDeviceRelative) return false;
+    vr::TrackedDeviceIndex_t device = vr::k_unTrackedDeviceIndexInvalid;
+    vr::HmdMatrix34_t mat{};
+    if (vr::VROverlay()->GetOverlayTransformTrackedDeviceRelative(lock.overlay, &device, &mat) !=
+        vr::VROverlayError_None)
+        return false;
+    return device == vr::k_unTrackedDeviceIndex_Hmd && matrices_close(mat, lock.head_relative);
+}
+
+static void apply_fallback_dashboard_lock(FallbackDashboardLock &lock) {
+    auto *ov = vr::VROverlay();
+    if (dashboard_transform_is_ours(lock)) return;
+    auto se = ov->SetOverlayTransformTrackedDeviceRelative(lock.overlay, vr::k_unTrackedDeviceIndex_Hmd,
+                                                           &lock.head_relative);
+    if (se == vr::VROverlayError_InvalidHandle) {
+        // The system UI process may have recreated its overlay during the
+        // fallback; reacquire the handle and apply the head-lock again.
+        vr::VROverlayHandle_t replacement = vr::k_ulOverlayHandleInvalid;
+        if (ov->FindOverlay("system.systemui", &replacement) == vr::VROverlayError_None) {
+            lock.overlay = replacement;
+            se = ov->SetOverlayTransformTrackedDeviceRelative(lock.overlay, vr::k_unTrackedDeviceIndex_Hmd,
+                                                              &lock.head_relative);
+        }
+    }
+    if (se != vr::VROverlayError_None && !lock.write_error_logged) {
+        lock.write_error_logged = true;
+        log_msg("tracking fallback: could not head-lock system dashboard: %s",
+                ov->GetOverlayErrorNameFromEnum(se));
+    }
+}
+
+static void lock_fallback_dashboard(FallbackDashboardLock &lock, bool nv, bool side) {
+    auto *ov = vr::VROverlay();
+    vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid;
+    auto fe = ov->FindOverlay("system.systemui", &overlay);
+    if (fe != vr::VROverlayError_None) return;
+
+    vr::VROverlayTransformType type = vr::VROverlayTransform_Invalid;
+    if (ov->GetOverlayTransformType(overlay, &type) != vr::VROverlayError_None) return;
+
+    FallbackDashboardLock next;
+    next.overlay = overlay;
+    next.saved_type = type;
+    if (type == vr::VROverlayTransform_Absolute) {
+        if (ov->GetOverlayTransformAbsolute(overlay, &next.saved_origin, &next.saved_mat) !=
+            vr::VROverlayError_None)
+            return;
+    } else if (type == vr::VROverlayTransform_TrackedDeviceRelative) {
+        if (ov->GetOverlayTransformTrackedDeviceRelative(overlay, &next.saved_device, &next.saved_mat) !=
+            vr::VROverlayError_None)
+            return;
+    } else {
+        return;
+    }
+    next.head_relative = fallback_head_relative_pose();
+    next.active = true;
+    next.last_check = std::chrono::steady_clock::now();
+    next.last_reassert = next.last_check;
+    auto se = ov->SetOverlayTransformTrackedDeviceRelative(overlay, vr::k_unTrackedDeviceIndex_Hmd,
+                                                           &next.head_relative);
+    if (se != vr::VROverlayError_None) {
+        log_msg("tracking fallback: could not head-lock system dashboard: %s",
+                ov->GetOverlayErrorNameFromEnum(se));
+        return;
+    }
+    lock = next;
+    float alpha = 0.0f;
+    ov->GetOverlayAlpha(overlay, &alpha);
+    log_msg("tracking fallback: head-locking system dashboard (nv=%d side=%d alpha=%.2f)",
+            nv ? 1 : 0, side ? 1 : 0, alpha);
+}
+
+static void release_fallback_dashboard_lock(FallbackDashboardLock &lock, bool fallback, bool dashboard_visible) {
+    if (!lock.active) return;
+    auto *ov = vr::VROverlay();
+    bool still_ours = dashboard_transform_is_ours(lock);
+    vr::EVROverlayError restore_err = vr::VROverlayError_None;
+    if (still_ours) {
+        bool restored_absolute = false;
+        if (dashboard_visible) {
+            // Leave the menu visible where it currently is, but convert it to a
+            // valid absolute (world-locked) transform in the current universe.
+            vr::ETrackingUniverseOrigin origin = vr::TrackingUniverseStanding;
+            if (lock.saved_type == vr::VROverlayTransform_Absolute) origin = lock.saved_origin;
+            vr::TrackedDevicePose_t hmd{};
+            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(origin, 0.0f, &hmd, 1);
+            if (hmd.bPoseIsValid || hmd.eTrackingResult == vr::TrackingResult_Fallback_RotationOnly) {
+                vr::HmdMatrix34_t abs = multiply_hmd_pose(hmd.mDeviceToAbsoluteTracking, lock.head_relative);
+                restore_err = ov->SetOverlayTransformAbsolute(lock.overlay, origin, &abs);
+                restored_absolute = true;
+            }
+        }
+        if (!restored_absolute) {
+            if (lock.saved_type == vr::VROverlayTransform_Absolute) {
+                restore_err = ov->SetOverlayTransformAbsolute(lock.overlay, lock.saved_origin, &lock.saved_mat);
+            } else if (lock.saved_type == vr::VROverlayTransform_TrackedDeviceRelative) {
+                restore_err = ov->SetOverlayTransformTrackedDeviceRelative(lock.overlay, lock.saved_device,
+                                                                           &lock.saved_mat);
+            }
+        }
+    }
+    if (restore_err != vr::VROverlayError_None) {
+        log_msg("tracking fallback: could not restore system dashboard: %s",
+                ov->GetOverlayErrorNameFromEnum(restore_err));
+    }
+    log_msg("tracking fallback: releasing system dashboard lock (still_fallback=%d dashboard_visible=%d "
+            "restored=%d)",
+            fallback ? 1 : 0, dashboard_visible ? 1 : 0, still_ours ? 1 : 0);
+    lock.active = false;
+    lock.overlay = vr::k_ulOverlayHandleInvalid;
+    lock.write_error_logged = false;
+}
+
+// If a previous panel instance was killed mid-fallback, system.systemui can be
+// left head-relative to the HMD. Recognise our fixed pose once tracking is
+// healthy again and turn it back into an ordinary world-locked transform.
+static void heal_leftover_fallback_dashboard() {
+    auto *ov = vr::VROverlay();
+    vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid;
+    if (ov->FindOverlay("system.systemui", &overlay) != vr::VROverlayError_None) return;
+    vr::VROverlayTransformType type = vr::VROverlayTransform_Invalid;
+    if (ov->GetOverlayTransformType(overlay, &type) != vr::VROverlayError_None ||
+        type != vr::VROverlayTransform_TrackedDeviceRelative)
+        return;
+    vr::TrackedDeviceIndex_t device = vr::k_unTrackedDeviceIndexInvalid;
+    vr::HmdMatrix34_t mat{};
+    if (ov->GetOverlayTransformTrackedDeviceRelative(overlay, &device, &mat) != vr::VROverlayError_None)
+        return;
+    if (device != vr::k_unTrackedDeviceIndex_Hmd || !matrices_close(mat, fallback_head_relative_pose())) return;
+
+    vr::TrackedDevicePose_t hmd{};
+    vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.0f, &hmd, 1);
+    if (!hmd.bPoseIsValid) return;
+    vr::HmdMatrix34_t abs = multiply_hmd_pose(hmd.mDeviceToAbsoluteTracking, mat);
+    auto ae = ov->SetOverlayTransformAbsolute(overlay, vr::TrackingUniverseStanding, &abs);
+    if (ae == vr::VROverlayError_None) log_msg("tracking fallback: healed leftover head-locked system dashboard");
+}
+
+static void update_fallback_dashboard_lock(FallbackDashboardLock &lock, bool nv, bool side) {
+    auto now = std::chrono::steady_clock::now();
+    if (lock.last_check.time_since_epoch().count() != 0 && now - lock.last_check < std::chrono::milliseconds(50))
+        return;
+    lock.last_check = now;
+
+    bool fallback = hmd_in_rotation_only_fallback();
+    bool dashboard_visible = vr::VROverlay()->IsDashboardVisible();
+    bool cameras_active = nv || side;
+    if (fallback && dashboard_visible && cameras_active) {
+        if (!lock.active) lock_fallback_dashboard(lock, nv, side);
+        if (lock.active && now - lock.last_reassert >= std::chrono::milliseconds(50)) {
+            lock.last_reassert = now;
+            apply_fallback_dashboard_lock(lock);
+        }
+    } else {
+        if (lock.active) release_fallback_dashboard_lock(lock, fallback, dashboard_visible);
+        if (!fallback && dashboard_visible &&
+            (lock.last_heal.time_since_epoch().count() == 0 ||
+             now - lock.last_heal >= std::chrono::seconds(1))) {
+            lock.last_heal = now;
+            heal_leftover_fallback_dashboard();
+        }
+    }
+}
+
 static void maybe_reassert_panel_ir(const StateSnapshot &st, bool busy) {
     if (busy || !st.nv) return;
     if (backend_command_running()) return;
@@ -2413,6 +2642,7 @@ static int run_panel(bool want_show, int lock_fd) {
     bool was_busy = false;
     int last_status_code = -1;
     const Controls controls;
+    FallbackDashboardLock fallback_lock;
 
     auto redraw = [&]() {
         model.hover = hover;
@@ -2583,10 +2813,15 @@ static int run_panel(bool want_show, int lock_fd) {
             last_ensure = now_tp;
             ensure_sidecam_preload(true);
         }
+        update_fallback_dashboard_lock(fallback_lock, model.nv, model.side);
         if (dirty) redraw();
         usleep(10000);
     }
 
+    if (fallback_lock.active) {
+        release_fallback_dashboard_lock(fallback_lock, hmd_in_rotation_only_fallback(),
+                                        vr::VROverlay()->IsDashboardVisible());
+    }
     log_msg("shutting down");
     if (listen_fd >= 0) {
         close(listen_fd);
