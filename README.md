@@ -16,20 +16,20 @@ It runs entirely in user space on the Steam Frame's `steamos` account, keeps Ste
   - Keeps the Steam Frame's existing built-in IR Room View Night Vision consistently active instead of letting it randomly drop out or fail to start.
   - Uses the built-in IR tracking cameras and scene IR emitter, and applies the headset passthrough tint.
   - Hides boundary visuals while leaving SteamVR's Chaperone System intact.
-  - Forces XRService's IR emitter mode to **Enabled** (`driver_cv.infraredEmittersMode=1`) while Night Vision or side cameras are active, instead of SteamVR's default **Auto** mode. In Auto mode XRService varies the emitter pulse width with camera exposure demand, which makes the floods shut off next to a bright IR floodlight and ramp to high beam in a dark scene regardless of the current limit; Enabled bypasses that modulation so the slider brightness is held steady.
+  - Forces XRService's IR emitter mode to **Enabled** (`driver_cv.infraredEmittersMode=1`) while Night Vision is active, instead of SteamVR's default **Auto** mode. In Auto mode XRService varies the emitter pulse width with camera exposure demand, which makes the floods shut off next to a bright IR floodlight and ramp to high beam in a dark scene regardless of the current limit; Enabled bypasses that modulation so the slider brightness is held steady. Side cameras do not touch the emitter mode.
   - **Arcturus-aware:** if an Arcturus Vision colour module is attached (detected read-only via its `led_status` sysfs `present=1` field), snapshots the current passthrough camera source selection and forces SteamVR to use the built-in IR camera source while Night Vision is active. Turning Night Vision off restores the saved source selection.
-  - Snapshots the affected SteamVR settings/config and the pre-activation IR emitter mode, restoring the live settings/emitter mode and the config byte-for-byte when disabled.
-  - Runs a user-systemd watchdog while active to reassert the mode, settings, emitter mode, and built-in IR camera source after SteamVR drops it or rewrites its config. The dashboard panel also reasserts the emitter mode while either view is active.
+  - Snapshots the affected SteamVR settings/config and the pre-activation IR emitter mode, restoring the live settings/emitter mode and the config byte-for-byte when disabled, even if side cameras remain active.
+  - Runs a user-systemd watchdog while active to reassert the mode, settings, emitter mode, and built-in IR camera source after SteamVR drops it or rewrites its config. The dashboard panel also reasserts the emitter mode while Night Vision is active.
 
 - **IR flood brightness**
   - Controls the scene IR illuminators (both sides, all four populated IR flood LEDs) from **5 mA to 160 mA**; SteamVR's default is 50 mA and 160 mA is the driver/hardware maximum.
-  - The saved brightness is applied whenever Night Vision or side cameras turn the emitters on, and the Night Vision watchdog reasserts it if SteamVR resets the LED current. Together with the forced Enabled emitter mode, changing the slider changes the steady IR output instead of only capping Auto-mode pulses.
-  - Turning Night Vision/side cameras off restores the normal LED state, including the original current when the emitters were already on, restores the pre-activation IR emitter mode live, and restores the original `steamvr.vrsettings` byte-for-byte once the last active view is off. If XRService turned the emitters on or off while the view was active (for example when the headset was put on after activation), that latest XRService request is honoured so hardware and XRService stay in sync.
+  - Flood control is Night Vision-only: the saved brightness is applied while Night Vision is active, and the Night Vision watchdog reasserts it if SteamVR resets the LED current. Together with the forced Enabled emitter mode, changing the slider changes the steady IR output instead of only capping Auto-mode pulses. The side-camera mirrors do not enable or control the floods because the scene IR LEDs face forward and are not useful for the peripheral cameras.
+  - Turning Night Vision off restores the normal LED state, including the original current when the emitters were already on, restores the pre-activation IR emitter mode live, and restores the original `steamvr.vrsettings` byte-for-byte — even while side cameras remain active. If XRService turned the emitters on or off while Night Vision was active (for example when the headset was put on after activation), that latest XRService request is honoured so hardware and XRService stay in sync. Side cameras never modify the IR emitter state or SteamVR config.
 
 - **Dashboard app**
   - Adds a **Splinter Frame** app to the SteamVR dashboard / quick launch.
   - Toggles Night Vision and side cameras independently.
-  - Controls IR flood brightness (5–160 mA) and side-mirror edge inset, vertical position, and size (50–200%).
+  - Controls IR flood brightness (5–160 mA; active only while Night Vision is on) and side-mirror edge inset, vertical position, and size (50–200%).
   - No SSH required during normal use.
 
 - **Side-camera mirrors**
@@ -40,7 +40,7 @@ It runs entirely in user space on the Steam Frame's `steamos` account, keeps Ste
   - Suppresses LED PWM flicker with per-frame brightness normalization while preserving a bright, high-contrast image.
   - Copies the live passthrough monochrome tint hue and keeps mirror positions/scale persistent.
 
-Night Vision and the side cameras can be used together or independently. Turning side cameras off does not kill SteamVR UI or dashboard helpers.
+Night Vision and the side cameras can be used together or independently. Side cameras do not control the IR floods; turning Night Vision off restores normal IR behavior even if the mirror view stays on. Turning side cameras off does not kill SteamVR UI or dashboard helpers.
 
 ## Repository layout
 
@@ -133,15 +133,15 @@ frame-nightvision ir brightness 80
 frame-nightvision ir reset       # back to 50 mA default
 ```
 
-The dashboard app exposes the same Night Vision and side-camera toggles plus IR flood brightness and mirror placement/size sliders. The IR brightness slider is active while Night Vision or side cameras are on and updates the emitters live. Settings are stored in the user's config/state directories under `~/.config/frame-sidecam`, `~/.config/frame-nightvision`, and `~/.local/state/frame-nightvision`.
+The dashboard app exposes the same Night Vision and side-camera toggles plus IR flood brightness and mirror placement/size sliders. The IR brightness slider is active only while Night Vision is on and updates the emitters live; side cameras never touch the floods. Settings are stored in the user's config/state directories under `~/.config/frame-sidecam`, `~/.config/frame-nightvision`, and `~/.local/state/frame-nightvision`.
 
 ## Notes and limitations
 
 - **Tracking-camera shutter/anti-flicker:** the upper tracking cameras alternate long/short exposures and lack the hardware strobe/anti-flicker setup of the passthrough cameras. SplinterFrame avoids the dark exposure half and normalizes brightness per frame to suppress LED PWM flicker. Extreme PWM lighting can still leave some rolling-shutter banding.
 - **Night Vision brightness matching:** the side mirrors use a high exposure anchor and high-contrast tone curve so highlights/flares approach white while dark areas stay dark; the image is matched as closely as practical to passthrough rather than being a calibrated photometric match.
 - **Arcturus Vision module:** SteamVR has no public API for choosing between the Arcturus colour feed and the Frame's built-in IR feed. SplinterFrame detects the module through sysfs without opening camera devices, then uses a small helper with SteamVR's private `IVRCameraPassthroughInternal_001` interface to flip only the RGB-source byte while Night Vision is active. The helper verifies the SteamVR `GetConfig`/`SetConfig` method code before calling it; if a SteamVR update changes that interface, it refuses to call it and `frame-nightvision status` reports the error. Night Vision still works in that case, but Arcturus colour may take over. The non-Arcturus path is tested on a Steam Frame; the Arcturus switching path should be verified on a module-equipped headset. Do not run another camera-source switcher (such as frame-autopass in automatic mode) alongside Night Vision, or the tools may fight over the source.
-- **Snapshots:** Night Vision and side-camera activation save the relevant SteamVR config/settings and Arcturus camera-source selection before changing them. Turning the feature off restores the saved state. If SteamVR was upgraded or settings were changed manually, review `frame-nightvision status` before toggling.
-- **IR emitter:** Night Vision and side cameras turn on the scene IR illuminator, and the brightness control can raise it to the hardware maximum of 160 mA (about 3.2× SteamVR's 50 mA default). Higher current increases IR output, heat, and power draw. Use it responsibly and avoid pointing emitters at people's eyes or optical equipment. SplinterFrame forces XRService's emitter mode to Enabled while active and restores the previous mode (normally Auto) plus the original config on off; if another tool edits `steamvr.vrsettings` or the emitter settings live at the same time it may fight that override.
+- **Snapshots:** Night Vision activation saves the relevant SteamVR config/settings and Arcturus camera-source selection before changing them, and turning Night Vision off restores that saved state (even if side cameras remain active). Side-camera activation only manages the viewer and preload hook and does not take or restore SteamVR config/IR snapshots. If SteamVR was upgraded or settings were changed manually, review `frame-nightvision status` before toggling.
+- **IR emitter:** Night Vision turns on the scene IR illuminator, and the brightness control can raise it to the hardware maximum of 160 mA (about 3.2× SteamVR's 50 mA default). The side cameras do not use or control the floods. Higher current increases IR output, heat, and power draw. Use it responsibly and avoid pointing emitters at people's eyes or optical equipment. SplinterFrame forces XRService's emitter mode to Enabled while Night Vision is active and restores the previous mode (normally Auto) plus the original config when Night Vision is turned off, even if side cameras remain on; if another tool edits `steamvr.vrsettings` or the emitter settings live at the same time it may fight that override.
 - **Platform:** built and tested for the Valve Steam Frame's ARM64 SteamVR environment and the `steamos` user account. The install paths in the manifest/desktop entry are rewritten to `$HOME` by `make install`.
 
 ## AI assistance

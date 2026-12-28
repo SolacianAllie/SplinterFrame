@@ -6,7 +6,8 @@
 // frame-nightvision backend (Room View Night Vision and the upper side-camera
 // view) through /home/steamos/.local/bin/frame-nightvision. Config snapshots and
 // restore logic stay in that backend; sliders persist their live UI settings
-// directly and the backend watchdog reasserts IR flood brightness.
+// directly and the backend watchdog reasserts IR flood brightness while Night
+// Vision is active. Side cameras do not control the IR floods.
 //
 // Modes:
 //   (no args)              run the dashboard overlay (SteamVR auto-launch)
@@ -611,8 +612,8 @@ static bool read_vrcmd_int(const char *key, int &value) {
 
 // In Auto (2) XRService modulates the IR emitter pulse width with camera
 // exposure, so a nearby IR floodlight drives the emitters off and dark scenes
-// drive them to high beam. Keep the live mode Enabled (1) while either view is
-// active; the backend snapshot/restores the original mode on off.
+// drive them to high beam. Keep the live mode Enabled (1) only while Night
+// Vision is active; the backend snapshot/restores the original mode on off.
 static void reassert_panel_ir_emitter_mode() {
     int mode = -1;
     if (!read_vrcmd_int(IR_EMITTER_MODE_KEY, mode)) return;
@@ -1429,7 +1430,7 @@ static void apply_ir_ma(UiModel &m, int ma, bool &dirty) {
     }
     m.ir_raw = raw;
     dirty = true;
-    if (!apply_ir_live(raw, m.nv || m.side)) {
+    if (!apply_ir_live(raw, m.nv)) {
         log_msg("IR brightness saved, live apply deferred/failed (raw=%d)", raw);
     }
 }
@@ -1753,7 +1754,7 @@ static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
     tr.draw(cv, 58, 149, "Full-screen IR room view, hidden boundary and IR emitter", 14, rgba(143, 175, 159, 1.0f), 0, 0);
     draw_action_button(cv, tr, ctl.nv, m.nv ? "Turn off" : "Turn on", m.nv, m.hover == CTL_NV, m.pressed == CTL_NV,
                        !m.busy);
-    bool ir_enabled = (m.nv || m.side) && !m.busy;
+    bool ir_enabled = m.nv && !m.busy;
     draw_slider(cv, tr, ctl.slider_ir, "IR brightness", ir_raw_to_ma(m.ir_raw), IR_MA_MIN, IR_MA_MAX, " mA",
                 m.hover == CTL_SLIDER_IR, m.pressed == CTL_SLIDER_IR, ir_enabled);
 
@@ -2233,7 +2234,7 @@ static std::string truncate_for_footer(const std::string &s, int px) {
 }
 
 static void maybe_reassert_panel_ir(const StateSnapshot &st, bool busy) {
-    if (busy || !(st.nv || st.side)) return;
+    if (busy || !st.nv) return;
     if (backend_command_running()) return;
     static auto last = std::chrono::steady_clock::time_point{};
     static auto last_mode = std::chrono::steady_clock::time_point{};

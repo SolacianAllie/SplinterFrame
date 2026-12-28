@@ -4,27 +4,29 @@
 
 Night Vision turns on full-screen Room View (from the IR tracking cameras),
 the IR emitter, the headset's existing monochrome passthrough tint, and
-invisible boundary settings.  While Night Vision or the side-camera view is
-active, XRService's IR emitter mode is forced Enabled (1) instead of Auto (2)
-so camera exposure cannot modulate the emitter pulse width (which otherwise
-shuts the floods off near a bright IR source and drives them to high beam in
-the dark).  The previous mode is snapshotted and restored on off.  If an
-Arcturus Vision colour module is attached, Night Vision also snapshots the
-current passthrough camera source and forces SteamVR to the built-in IR
-camera source until it is turned off.  A user-systemd watchdog reasserts the
-state, settings, emitter mode, and IR camera source while Night Vision is on.
+invisible boundary settings.  While Night Vision is active, XRService's IR
+emitter mode is forced Enabled (1) instead of Auto (2) so camera exposure
+cannot modulate the emitter pulse width (which otherwise shuts the floods off
+near a bright IR source and drives them to high beam in the dark).  The
+previous mode is snapshotted and restored on off.  If an Arcturus Vision
+colour module is attached, Night Vision also snapshots the current
+passthrough camera source and forces SteamVR to the built-in IR camera source
+until it is turned off.  A user-systemd watchdog reasserts the state,
+settings, emitter mode, and IR camera source while Night Vision is on.
 Turning it off stops the watchdog, restores the live SteamVR settings / Room
 View / IR emitter mode / IR LED / camera source state that were present
 before activation, and restores the original steamvr.vrsettings file
-byte-for-byte once the last active view is off.
+byte-for-byte, even if the side-camera view remains active.
 
 The side-camera view copies the headset's upper-left / upper-right tracking
 camera frames out of XRService via an inert LD_PRELOAD hook and renders a
 head-locked night-vision overlay with two side mirrors on a curved overlay that
 wraps toward the viewer near the edges.  It can run alongside Night Vision or
-by itself.  The hook preload drop-in and hook library
-are owned by the Night Vision app and kept installed permanently so enabling
-side cameras does not require restarting SteamVR.
+by itself.  Side cameras do not control the IR floods or XRService's emitter
+mode; those remain Night Vision-only because the scene floods face forward.
+The hook preload drop-in and hook library are owned by the Night Vision app
+and kept installed permanently so enabling side cameras does not require
+restarting SteamVR.
 
 Usage: frame-nightvision on|off|toggle|status
        frame-nightvision side [on|off|toggle|status|position [reset|left <x> <y>|right <x> <y>|scale <percent>]]
@@ -614,7 +616,7 @@ def xrservice_led_enabled(default):
 
 
 def led_restore(orig):
-    """Restore normal IR emitter state after Night Vision/side view turns OFF.
+    """Restore normal IR emitter state after Night Vision turns OFF.
 
     XRService owns the normal emitters-on/off request.  If it turned the
     emitters on (or off) while our view was active - for example because the
@@ -1357,63 +1359,105 @@ def side_reassert_nv():
             log(f"  side camera: watchdog restart warning: {exc}")
 
 
+SIDE_STATE_VERSION = 2
+SIDE_LEGACY_IR_KEYS = ("config", "led", "ir_emitter_mode")
+
+
+def side_has_legacy_ir(state):
+    if not isinstance(state, dict):
+        return False
+    try:
+        version = int(state.get("version", 1))
+    except (TypeError, ValueError):
+        version = 1
+    return version < SIDE_STATE_VERSION or any(
+        key in state for key in SIDE_LEGACY_IR_KEYS)
+
+
+def side_migrate_legacy_state(state, restore_ir=True):
+    """Migrate old side-camera state that used to own IR/config snapshots.
+
+    Returns (cleaned, errors).  When Night Vision is inactive, restore the
+    pre-side IR LED, emitter mode and config snapshot once.  When Night Vision
+    is active its restore remains authoritative, so stale side snapshots are
+    simply dropped.
+    """
+    if not side_has_legacy_ir(state):
+        return False, []
+    errors = []
+    if restore_ir:
+        if isinstance(state.get("led"), dict):
+            try:
+                got = led_restore(state["led"])
+                log(f"  legacy side-camera state: IR emitter restored: {got}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"legacy IR LED restore failed: {exc}")
+                log(f"  legacy side-camera state: IR LED restore warning: {exc}")
+        if "ir_emitter_mode" in state:
+            try:
+                if vr_available():
+                    orig_mode, _ = restore_ir_emitter_mode(
+                        state.get("ir_emitter_mode"), SIDE_CONFIG_SNAPSHOT)
+                    log("  legacy side-camera state: IR emitter mode restored: "
+                        f"{ir_emitter_mode_label(orig_mode)}.")
+                else:
+                    log("  legacy side-camera state: SteamVR not reachable; "
+                        "IR emitter mode will restore from config snapshot.")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"legacy IR emitter mode restore failed: {exc}")
+                log(f"  legacy side-camera state: IR emitter mode restore warning: {exc}")
+        cfg = state.get("config")
+        if isinstance(cfg, dict):
+            try:
+                wait_config_settle(quiet=0.6, timeout=4.0)
+                digest = restore_config_snapshot(
+                    cfg.get("sha256"), cfg.get("mode"),
+                    snapshot_path=SIDE_CONFIG_SNAPSHOT)
+                log(f"  legacy side-camera state: config restored byte-for-byte: {digest}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"legacy config restore failed: {exc}")
+                log(f"  legacy side-camera state: config restore warning: {exc}")
+    else:
+        log("  legacy side-camera state: Night Vision owns IR floods; "
+            "dropping stale side-camera IR snapshots.")
+    if errors:
+        return False, errors
+    for key in SIDE_LEGACY_IR_KEYS:
+        state.pop(key, None)
+    state["version"] = SIDE_STATE_VERSION
+    return True, []
+
+
 def side_on():
     already = side_is_active()
     state = read_side_state() if already else None
     nv_state = read_state()
     nv_active = bool(nv_state and nv_state.get("active"))
+    migration_errors = []
 
     if already:
         state.pop("layout_requested", None)
         state.pop("layout_effective", None)
-        if not isinstance(state.get("config"), dict):
-            if SIDE_CONFIG_SNAPSHOT.exists():
-                state["config"] = {"path": str(CONFIG_PATH), "snapshot": SIDE_CONFIG_SNAPSHOT.name,
-                                   "sha256": sha256_file(SIDE_CONFIG_SNAPSHOT),
-                                   "size": SIDE_CONFIG_SNAPSHOT.stat().st_size}
-            elif CONFIG_PATH.exists():
-                state["config"] = save_config_snapshot_to(SIDE_CONFIG_SNAPSHOT)
-        if not isinstance(state.get("led"), dict):
-            if nv_active and isinstance(nv_state.get("led"), dict):
-                state["led"] = dict(nv_state["led"])
-            else:
-                state["led"] = led_snapshot()
-        ensure_state_ir_emitter_mode(state, SIDE_CONFIG_SNAPSHOT)
-        write_side_state(state)
+        cleaned, migration_errors = side_migrate_legacy_state(
+            state, restore_ir=not nv_active)
+        if cleaned:
+            write_side_state(state)
+        elif migration_errors:
+            for err in migration_errors:
+                log(f"  side-camera legacy IR cleanup warning: {err}")
         log("Side-camera view is already ON; reasserting resources.")
     else:
         ensure_state_dir()
-        log("Snapshotting side-camera state ...")
-        try:
-            if nv_active and isinstance(nv_state.get("config"), dict) and CONFIG_SNAPSHOT.exists():
-                config_snap = copy_config_snapshot(CONFIG_SNAPSHOT, SIDE_CONFIG_SNAPSHOT,
-                                                   nv_state["config"])
-            else:
-                config_snap = save_config_snapshot_to(SIDE_CONFIG_SNAPSHOT)
-            if nv_active and isinstance(nv_state.get("led"), dict):
-                led_orig = dict(nv_state["led"])
-            else:
-                led_orig = led_snapshot()
-            if nv_active:
-                emitter_orig = inherited_ir_emitter_mode(nv_state, CONFIG_SNAPSHOT)
-            else:
-                emitter_orig = snapshot_ir_emitter_mode()
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"could not snapshot side-camera state: {exc}")
         state = {
-            "version": 1,
+            "version": SIDE_STATE_VERSION,
             "active": True,
             "started_at": now_iso(),
             "boot_id": boot_id(),
-            "config": config_snap,
-            "led": led_orig,
-            "ir_emitter_mode": emitter_orig,
             "hook_pid": None,
             "vrserver_pid": None,
         }
         write_side_state(state)
-        log(f"  config snapshot: {config_snap['sha256']}  IR LED before: {led_orig}")
-        log(f"  IR emitter mode before: {ir_emitter_mode_label(emitter_orig['original'])}")
+        log("Side-camera view does not control the IR floods (Night Vision only).")
 
     try:
         side_ensure_preload(strict=True)
@@ -1450,19 +1494,6 @@ def side_on():
         if not wait_for_steamvr_ui(20.0):
             log("  SteamVR dashboard UI not detected yet; starting viewer isolated.")
         side_reassert_nv()
-        if not nv_is_active():
-            led_reassert_target()
-        else:
-            # Night Vision owns the LED, but keeping it on is shared behavior.
-            try:
-                led_reassert_target()
-            except Exception:
-                pass
-        prev_mode, mode_changed = force_ir_emitter_enabled()
-        if mode_changed:
-            log(f"  IR emitter mode forced Enabled (was {ir_emitter_mode_label(prev_mode)}).")
-        else:
-            log("  IR emitter mode Enabled.")
         viewer_pid = side_start_viewer()
         h = side_shm_header() or {}
         state = read_side_state() or state
@@ -1476,9 +1507,12 @@ def side_on():
         write_side_state(state)
         log("Side-camera view ON.")
         log(f"  - viewer active (pid {viewer_pid}), XRService hook pid {state['hook_pid']}")
-        log(f"  - IR emitter enabled; Night Vision {'ON' if nv_is_active() else 'OFF'}")
+        log(f"  - Night Vision {'ON' if nv_is_active() else 'OFF'}; "
+            "IR floods are controlled only by Night Vision")
+        if migration_errors:
+            log("  - legacy IR cleanup warnings: " + "; ".join(migration_errors))
         log("Turn it off with: frame-nightvision side off")
-        return 0
+        return 1 if migration_errors else 0
     except Exception as exc:  # noqa: BLE001
         log(f"Side-camera activation failed: {exc}")
         if not already:
@@ -1487,33 +1521,7 @@ def side_on():
                 side_stop_viewer()
             except Exception:  # noqa: BLE001
                 pass
-            if not nv_is_active():
-                try:
-                    got = led_restore(state.get("led"))
-                    log(f"  IR emitter restored: {got}")
-                except Exception as e2:  # noqa: BLE001
-                    log(f"  IR emitter rollback warning: {e2}")
-                try:
-                    if vr_available():
-                        orig_mode, _ = restore_ir_emitter_mode(
-                            state.get("ir_emitter_mode"), SIDE_CONFIG_SNAPSHOT)
-                        log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
-                    else:
-                        log("  SteamVR not reachable; IR emitter mode will restore from config snapshot.")
-                except Exception as e2:  # noqa: BLE001
-                    log(f"  IR emitter mode rollback warning: {e2}")
-                try:
-                    cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
-                    if cfg:
-                        wait_config_settle(quiet=0.6, timeout=4.0)
-                        digest = restore_config_snapshot(
-                            cfg.get("sha256"), cfg.get("mode"),
-                            snapshot_path=SIDE_CONFIG_SNAPSHOT)
-                        log(f"  config restored byte-for-byte: {digest}")
-                except Exception as e2:  # noqa: BLE001
-                    log(f"  config rollback warning: {e2}")
-            else:
-                log("  leaving IR emitter mode Enabled for active Night Vision")
+            # Side cameras never modify IR emitter state or the SteamVR config.
             try:
                 side_ensure_preload(strict=False)
             except Exception as e2:  # noqa: BLE001
@@ -1533,38 +1541,11 @@ def side_off():
     side_stop_viewer()
     nv_active = nv_is_active()
     if active:
-        if nv_active:
-            log("Night Vision is ON; leaving IR emitter, emitter mode, settings and "
-                "config snapshot to it.")
-        else:
-            try:
-                got = led_restore(state.get("led"))
-                log(f"  IR emitter restored: {got}")
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"IR LED restore failed: {exc}")
-            try:
-                if vr_available():
-                    orig_mode, _ = restore_ir_emitter_mode(
-                        state.get("ir_emitter_mode"), SIDE_CONFIG_SNAPSHOT)
-                    log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
-                else:
-                    log("  SteamVR not reachable; IR emitter mode will restore from config snapshot.")
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"IR emitter mode restore failed: {exc}")
-                log(f"  IR emitter mode restore warning: {exc}")
-            cfg = state.get("config")
-            if isinstance(cfg, dict):
-                try:
-                    wait_config_settle(quiet=0.8, timeout=5.0)
-                    digest = restore_config_snapshot(
-                        cfg.get("sha256"), cfg.get("mode"),
-                        snapshot_path=SIDE_CONFIG_SNAPSHOT)
-                    cfg["restored_sha256"] = digest
-                    state["config"] = cfg
-                    log(f"  Config restored byte-for-byte: sha256 {digest}")
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"config restore failed: {exc}")
-                    log(f"  config restore warning: {exc}")
+        cleaned, migration_errors = side_migrate_legacy_state(
+            state, restore_ir=not nv_active)
+        errors.extend(migration_errors)
+        log("Side cameras do not control the IR floods; leaving emitter state and "
+            "config to SteamVR/Night Vision.")
         try:
             side_ensure_preload(strict=False)
         except Exception as exc:  # noqa: BLE001
@@ -1602,11 +1583,10 @@ def side_status():
     if state:
         if active:
             log(f"  started: {state.get('started_at')}")
-            log(f"  config snapshot: {state.get('config', {}).get('sha256')}")
-            log(f"  IR LED before: {state.get('led')}")
-            orig_mode = ir_emitter_mode_original(state.get("ir_emitter_mode"),
-                                                  SIDE_CONFIG_SNAPSHOT)
-            log(f"  IR emitter mode before: {ir_emitter_mode_label(orig_mode)}")
+            if side_has_legacy_ir(state):
+                log("  legacy side-camera IR snapshots: pending cleanup (toggle side cameras)")
+            else:
+                log("  IR floods: Night Vision only (side cameras do not control emitters)")
         else:
             log(f"  last restored: {state.get('restored_at')}")
     unit_state, pid = side_viewer_status()
@@ -2150,28 +2130,27 @@ def cmd_on():
     if state and state.get("active") is False:
         pass
 
+    # Side cameras no longer own IR/config snapshots.  If an upgraded
+    # side-camera state from an older version still does, release it before
+    # taking Night Vision's own pre-activation snapshot.
     side_state = read_side_state() if side_is_active() else None
-    side_active_at_start = bool(side_state)
+    if side_state and side_has_legacy_ir(side_state):
+        cleaned, migration_errors = side_migrate_legacy_state(side_state, restore_ir=True)
+        if cleaned:
+            write_side_state(side_state)
+        if migration_errors:
+            raise RuntimeError(
+                "could not release legacy side-camera IR state: "
+                + "; ".join(migration_errors))
+
     ensure_state_dir()
     log("Snapshotting SteamVR settings and config ...")
     try:
         settings = snapshot_settings()
-        if side_active_at_start and isinstance(side_state.get("config"), dict) \
-                and SIDE_CONFIG_SNAPSHOT.exists():
-            # Keep the original config snapshot taken before side-camera startup.
-            config_snap = copy_config_snapshot(SIDE_CONFIG_SNAPSHOT, CONFIG_SNAPSHOT,
-                                               side_state["config"])
-        else:
-            config_snap = save_original_snapshot()
+        config_snap = save_original_snapshot()
         rv_orig = roomview_original_state()
-        if side_active_at_start and isinstance(side_state.get("led"), dict):
-            led_orig = dict(side_state["led"])
-        else:
-            led_orig = led_snapshot()
-        if side_active_at_start:
-            emitter_orig = inherited_ir_emitter_mode(side_state, SIDE_CONFIG_SNAPSHOT)
-        else:
-            emitter_orig = snapshot_ir_emitter_mode()
+        led_orig = led_snapshot()
+        emitter_orig = snapshot_ir_emitter_mode()
         arc_state = snapshot_arcturus_camera_source()
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"could not snapshot current SteamVR state: {exc}")
@@ -2242,16 +2221,11 @@ def cmd_on():
         except Exception:
             pass
         try:
-            if side_active_at_start:
-                log("  leaving IR emitter ON for the active side-camera view")
-            else:
-                led_restore(led_orig)
+            led_restore(led_orig)
         except Exception as e2:  # noqa: BLE001
             log(f"  rollback LED warning: {e2}")
         try:
-            if side_active_at_start:
-                log("  leaving IR emitter mode Enabled for the active side-camera view")
-            elif vr_available():
+            if vr_available():
                 orig_mode, _ = restore_ir_emitter_mode(
                     state.get("ir_emitter_mode"), CONFIG_SNAPSHOT)
                 log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
@@ -2277,14 +2251,11 @@ def cmd_on():
             roomview_send(rv_orig)
         except Exception as e2:  # noqa: BLE001
             log(f"  rollback Room View warning: {e2}")
-        if side_active_at_start:
-            log("  leaving config snapshot to the active side-camera view")
-        else:
-            wait_config_settle(quiet=0.6, timeout=4.0)
-            try:
-                restore_config_snapshot(config_snap["sha256"], config_snap.get("mode"))
-            except Exception as e2:  # noqa: BLE001
-                log(f"  rollback config warning: {e2}")
+        wait_config_settle(quiet=0.6, timeout=4.0)
+        try:
+            restore_config_snapshot(config_snap["sha256"], config_snap.get("mode"))
+        except Exception as e2:  # noqa: BLE001
+            log(f"  rollback config warning: {e2}")
         state["active"] = False
         state["failed_at"] = now_iso()
         state["error"] = str(exc)
@@ -2311,18 +2282,14 @@ def restore_everything(state, label="Night vision OFF."):
     led_orig = state.get("led") if isinstance(state.get("led"), dict) else {}
 
     stop_watchdog()
-    side_active = side_is_active()
 
-    # LED is independent of SteamVR; restore it unless the side-camera view
-    # still needs the IR emitter (it restores the original LED state on off).
-    if side_active:
-        log("  IR emitter left ON for the active side-camera view.")
-    else:
-        try:
-            got = led_restore(led_orig)
-            log(f"  IR emitter restored: {got}")
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"IR LED restore failed: {exc}")
+    # Side cameras do not own the IR floods; Night Vision restores the normal
+    # SteamVR LED state even if the side-camera view remains active.
+    try:
+        got = led_restore(led_orig)
+        log(f"  IR emitter restored: {got}")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"IR LED restore failed: {exc}")
 
     live_ok = False
     if vr_available():
@@ -2334,28 +2301,16 @@ def restore_everything(state, label="Night vision OFF."):
         else:
             for e in errs:
                 log(f"  setting restore warning: {e}")
-        if side_active:
-            try:
-                prev_mode, mode_changed = force_ir_emitter_enabled()
-                if mode_changed:
-                    log("  IR emitter mode left Enabled for the active side-camera view "
-                        f"(was {ir_emitter_mode_label(prev_mode)}).")
-                else:
-                    log("  IR emitter mode left Enabled for the active side-camera view.")
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"IR emitter mode reassert failed: {exc}")
-                log(f"  IR emitter mode reassert warning: {exc}")
-        else:
-            try:
-                orig_mode, mode_changed = restore_ir_emitter_mode(
-                    state.get("ir_emitter_mode"), CONFIG_SNAPSHOT)
-                if mode_changed:
-                    log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
-                else:
-                    log(f"  IR emitter mode already {ir_emitter_mode_label(orig_mode)}.")
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"IR emitter mode restore failed: {exc}")
-                log(f"  IR emitter mode restore warning: {exc}")
+        try:
+            orig_mode, mode_changed = restore_ir_emitter_mode(
+                state.get("ir_emitter_mode"), CONFIG_SNAPSHOT)
+            if mode_changed:
+                log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
+            else:
+                log(f"  IR emitter mode already {ir_emitter_mode_label(orig_mode)}.")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"IR emitter mode restore failed: {exc}")
+            log(f"  IR emitter mode restore warning: {exc}")
         try:
             arc_errs, arc_msg = restore_arcturus_camera_source(state)
         except Exception as exc:  # noqa: BLE001
@@ -2381,19 +2336,15 @@ def restore_everything(state, label="Night vision OFF."):
                 arc_cs["restore_error"] = "SteamVR not reachable"
                 log("  Arcturus camera source restore skipped: SteamVR not reachable.")
 
-    # Restore the exact pre-activation steamvr.vrsettings file once the last
-    # illumination feature is off; side-camera off owns the shared snapshot
-    # while it remains active (it still needs the forced emitter mode).
-    if side_active:
-        log("  Config snapshot left to the active side-camera view.")
-    else:
-        try:
-            digest = restore_config_snapshot(config_snap.get("sha256"), config_snap.get("mode"))
-            log(f"  Config restored byte-for-byte: sha256 {digest}")
-            config_snap["restored_sha256"] = digest
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"config restore failed: {exc}")
-            log(f"  config restore warning: {exc}")
+    # Restore the exact pre-activation steamvr.vrsettings file; side cameras
+    # do not own a config snapshot and may remain active.
+    try:
+        digest = restore_config_snapshot(config_snap.get("sha256"), config_snap.get("mode"))
+        log(f"  Config restored byte-for-byte: sha256 {digest}")
+        config_snap["restored_sha256"] = digest
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"config restore failed: {exc}")
+        log(f"  config restore warning: {exc}")
 
     state["active"] = False
     state["restored_at"] = now_iso()
@@ -2468,10 +2419,7 @@ def cmd_status():
             else:
                 ss0 = read_side_state()
                 if ss0 and ss0.get("active"):
-                    orig_mode = ir_emitter_mode_original(ss0.get("ir_emitter_mode"),
-                                                         SIDE_CONFIG_SNAPSHOT)
-                    note = (f" (forced Enabled while active; restore to "
-                            f"{ir_emitter_mode_label(orig_mode)})")
+                    note = " (side cameras do not control IR floods)"
             log(f"  IR emitter mode now: {ir_emitter_mode_label(live_mode)}{note}")
         except Exception as exc:  # noqa: BLE001
             log(f"  IR emitter mode now: unavailable ({exc})")
@@ -2516,14 +2464,10 @@ def cmd_status():
 
 
 def ir_feature_active():
-    """Whether Night Vision or side cameras currently own the IR emitters."""
+    """Whether Night Vision currently owns the IR floods (side cameras never do)."""
     state = read_state()
-    nv = bool(state and state.get("active")
-              and (not state.get("boot_id") or state.get("boot_id") == boot_id()))
-    side = read_side_state()
-    side_active = bool(side and side.get("active")
-                       and (not side.get("boot_id") or side.get("boot_id") == boot_id()))
-    return nv or side_active
+    return bool(state and state.get("active")
+                and (not state.get("boot_id") or state.get("boot_id") == boot_id()))
 
 
 def cmd_ir(action, args):
@@ -2544,10 +2488,7 @@ def cmd_ir(action, args):
                 note = (f" (forced Enabled while active; restore to "
                         f"{ir_emitter_mode_label(orig_mode)})")
             elif side and side.get("active"):
-                orig_mode = ir_emitter_mode_original(side.get("ir_emitter_mode"),
-                                                     SIDE_CONFIG_SNAPSHOT)
-                note = (f" (forced Enabled while active; restore to "
-                        f"{ir_emitter_mode_label(orig_mode)})")
+                note = " (side cameras do not control IR floods)"
             log(f"IR emitter mode: live {ir_emitter_mode_label(live_mode)}{note}")
         except Exception as exc:  # noqa: BLE001
             log(f"IR emitter mode: unavailable ({exc})")
@@ -2575,8 +2516,7 @@ def cmd_ir(action, args):
         log(f"IR floods set to {ir_raw_to_ma(brightness)} mA (raw {brightness}); live."
             f" {state}.")
     else:
-        log(f"IR floods set to {ma} mA (raw {raw}); applies while Night Vision or "
-            "side cameras are on.")
+        log(f"IR floods set to {ma} mA (raw {raw}); applies while Night Vision is on.")
     return 0
 
 
@@ -2761,8 +2701,9 @@ Commands:
   side [status]
            show the side-camera (upper left/right) mirror state
   side on  enable the side-camera view; the hook preload is kept permanently
-           dormant so SteamVR does not need a restart
-  side off stop the side-camera view and restore LED/config state
+           dormant so SteamVR does not need a restart (side cameras do not
+           control the IR floods or emitter mode)
+  side off stop the side-camera view
   side toggle
            toggle the side-camera view
   side position [status|reset|left <x> <y>|right <x> <y>|scale <percent>]
@@ -2772,11 +2713,12 @@ Commands:
            show the saved IR flood brightness and live LED current
   ir brightness <mA>
            set IR flood brightness from 5 to 160 mA (default 50 mA); saved
-           persistently and applied live while Night Vision or side cameras
-           are on, with the watchdog reasserting it if SteamVR resets it.
-           While either view is active, driver_cv.infraredEmittersMode is
-           forced Enabled (1) so Auto exposure cannot dim/shut off the
-           floods; the pre-activation mode is restored on off
+           persistently and applied live while Night Vision is on, with the
+           watchdog reasserting it if SteamVR resets it. While Night Vision
+           is active, driver_cv.infraredEmittersMode is forced Enabled (1) so
+           Auto exposure cannot dim/shut off the floods; the pre-activation
+           mode is restored when Night Vision turns off, even if side cameras
+           remain active
   ir reset reset IR flood brightness to the 50 mA default
 
 Night Vision keeps SteamVR's Chaperone System itself enabled (steamvr.disableChaperone
