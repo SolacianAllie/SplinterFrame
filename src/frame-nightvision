@@ -4,14 +4,19 @@
 
 Night Vision turns on full-screen Room View (from the IR tracking cameras),
 the IR emitter, the headset's existing monochrome passthrough tint, and
-invisible boundary settings.  If an Arcturus Vision colour module is
-attached, Night Vision also snapshots the current passthrough camera source
-and forces SteamVR to the built-in IR camera source until it is turned off.
-A user-systemd watchdog reasserts the state, settings, and IR camera source
-while Night Vision is on.  Turning it off stops the watchdog, restores the
-live SteamVR settings / Room View / IR LED / camera source state that were
-present before activation, and restores the original steamvr.vrsettings file
-byte-for-byte.
+invisible boundary settings.  While Night Vision or the side-camera view is
+active, XRService's IR emitter mode is forced Enabled (1) instead of Auto (2)
+so camera exposure cannot modulate the emitter pulse width (which otherwise
+shuts the floods off near a bright IR source and drives them to high beam in
+the dark).  The previous mode is snapshotted and restored on off.  If an
+Arcturus Vision colour module is attached, Night Vision also snapshots the
+current passthrough camera source and forces SteamVR to the built-in IR
+camera source until it is turned off.  A user-systemd watchdog reasserts the
+state, settings, emitter mode, and IR camera source while Night Vision is on.
+Turning it off stops the watchdog, restores the live SteamVR settings / Room
+View / IR emitter mode / IR LED / camera source state that were present
+before activation, and restores the original steamvr.vrsettings file
+byte-for-byte once the last active view is off.
 
 The side-camera view copies the headset's upper-left / upper-right tracking
 camera frames out of XRService via an inert LD_PRELOAD hook and renders a
@@ -113,6 +118,16 @@ PGREP = "/usr/bin/pgrep"
 WATCHDOG_UNIT = "frame-nightvision-watchdog.service"
 TARGET_HUE = 0.33  # fallback only; normal use copies the pre-activation hue
 DEFAULT_IR_BRIGHTNESS = 1279       # = 50 mA, SteamVR's pre-activation default
+IR_EMITTER_MODE_KEY = "driver_cv.infraredEmittersMode"
+IR_EMITTER_MODE_DISABLED = 0
+IR_EMITTER_MODE_ENABLED = 1
+IR_EMITTER_MODE_AUTO = 2
+IR_EMITTER_MODE_DEFAULT = IR_EMITTER_MODE_AUTO
+IR_EMITTER_MODE_NAMES = {
+    IR_EMITTER_MODE_DISABLED: "Disabled",
+    IR_EMITTER_MODE_ENABLED: "Enabled",
+    IR_EMITTER_MODE_AUTO: "Auto",
+}
 ROOMVIEW_PORT = 27062
 ROOMVIEW_TARGET = "vrcompositor_systemlayer"
 LOOP_INTERVAL = 1.0
@@ -632,6 +647,127 @@ def led_restore(orig):
 
 
 # --------------------------------------------------------------------------- #
+# XRService IR emitter mode
+# --------------------------------------------------------------------------- #
+
+def ir_emitter_mode_label(mode):
+    try:
+        value = int(mode)
+    except (TypeError, ValueError):
+        return str(mode)
+    name = IR_EMITTER_MODE_NAMES.get(value)
+    return f"{value} ({name})" if name else str(value)
+
+
+def emitter_mode_from_config_file(path):
+    """Read driver_cv.infraredEmittersMode from a config snapshot, if present."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    section = data.get("driver_cv")
+    if not isinstance(section, dict):
+        return None
+    value = section.get("infraredEmittersMode")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def snapshot_ir_emitter_mode():
+    """Snapshot the live effective XRService emitter mode before forcing it.
+
+    In Auto (2), XRService modulates the IR emitter pulse width with camera
+    exposure demand: a bright IR floodlight nearby drives it toward off and a
+    dark scene drives it to high beam.  Enabled (1) holds the emitters on so
+    the mp3317 current set by the slider stays in effect.
+    """
+    return {"original": int(vr_get(IR_EMITTER_MODE_KEY, "int"))}
+
+
+def inherited_ir_emitter_mode(owner_state, snapshot_path=None):
+    """Return a valid emitter-mode snapshot, inheriting from an active feature.
+
+    Older state files (or a feature that became active before its owner state
+    was updated) may not contain ir_emitter_mode.  Infer the pre-activation
+    value from the owner's config snapshot, falling back to Auto (2).
+    """
+    if isinstance(owner_state, dict):
+        item = owner_state.get("ir_emitter_mode")
+        if isinstance(item, dict):
+            try:
+                return {"original": int(item["original"])}
+            except (KeyError, TypeError, ValueError):
+                pass
+        elif isinstance(item, int) and not isinstance(item, bool):
+            return {"original": item}
+    if snapshot_path:
+        value = emitter_mode_from_config_file(snapshot_path)
+        if value is not None:
+            return {"original": value}
+    return {"original": IR_EMITTER_MODE_DEFAULT}
+
+
+def ensure_state_ir_emitter_mode(state, snapshot_path=None):
+    """Fill a missing ir_emitter_mode snapshot in a state from an older version."""
+    if not isinstance(state, dict):
+        return False
+    current = state.get("ir_emitter_mode")
+    if isinstance(current, dict):
+        try:
+            int(current["original"])
+            return False
+        except (KeyError, TypeError, ValueError):
+            pass
+    state["ir_emitter_mode"] = inherited_ir_emitter_mode(state, snapshot_path)
+    return True
+
+
+def ir_emitter_mode_original(snapshot, snapshot_path=None):
+    if isinstance(snapshot, dict):
+        try:
+            return int(snapshot["original"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    elif isinstance(snapshot, int) and not isinstance(snapshot, bool):
+        return snapshot
+    if snapshot_path:
+        value = emitter_mode_from_config_file(snapshot_path)
+        if value is not None:
+            return value
+    return IR_EMITTER_MODE_DEFAULT
+
+
+def force_ir_emitter_enabled():
+    """Force driver_cv.infraredEmittersMode=Enabled (1) live via vrcmd.
+
+    Returns (live_before, changed).  On success the live mode is guaranteed to
+    be Enabled; on failure vr_set/vr_get raise.
+    """
+    live = int(vr_get(IR_EMITTER_MODE_KEY, "int"))
+    if live == IR_EMITTER_MODE_ENABLED:
+        return live, False
+    vr_set(IR_EMITTER_MODE_KEY, "int", IR_EMITTER_MODE_ENABLED, verify=True)
+    return live, True
+
+
+def restore_ir_emitter_mode(snapshot, snapshot_path=None):
+    """Restore the pre-activation live emitter mode via vrcmd.
+
+    Returns (original, changed).  The config file itself is restored
+    byte-for-byte from the snapshot by the caller.
+    """
+    original = ir_emitter_mode_original(snapshot, snapshot_path)
+    live = int(vr_get(IR_EMITTER_MODE_KEY, "int"))
+    if live == original:
+        return original, False
+    vr_set(IR_EMITTER_MODE_KEY, "int", original, verify=True)
+    return original, True
+
+
+# --------------------------------------------------------------------------- #
 # Config file snapshot / restore
 # --------------------------------------------------------------------------- #
 
@@ -680,11 +816,13 @@ def wait_config_settle(quiet=0.8, timeout=5.0):
     return False
 
 
-def restore_config_snapshot(expected_hash=None, mode=None, verify_quiet=0.8):
+def restore_config_snapshot(expected_hash=None, mode=None, verify_quiet=0.8,
+                            snapshot_path=None):
     """Atomically restore the saved steamvr.vrsettings and verify it stays put."""
-    if not CONFIG_SNAPSHOT.exists():
-        raise RuntimeError(f"missing config snapshot {CONFIG_SNAPSHOT}")
-    data = CONFIG_SNAPSHOT.read_bytes()
+    snap = Path(snapshot_path) if snapshot_path is not None else CONFIG_SNAPSHOT
+    if not snap.exists():
+        raise RuntimeError(f"missing config snapshot {snap}")
+    data = snap.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     if expected_hash and digest != expected_hash:
         raise RuntimeError(
@@ -1198,6 +1336,13 @@ def side_reassert_nv():
     except Exception as exc:  # noqa: BLE001
         log(f"  side camera: LED reassert warning: {exc}")
     try:
+        prev_mode, mode_changed = force_ir_emitter_enabled()
+        if mode_changed:
+            log("  side camera: reasserted IR emitter mode Enabled "
+                f"(was {ir_emitter_mode_label(prev_mode)})")
+    except Exception as exc:  # noqa: BLE001
+        log(f"  side camera: IR emitter mode reassert warning: {exc}")
+    try:
         apply_night_settings()
     except Exception as exc:  # noqa: BLE001
         log(f"  side camera: settings reassert warning: {exc}")
@@ -1233,6 +1378,7 @@ def side_on():
                 state["led"] = dict(nv_state["led"])
             else:
                 state["led"] = led_snapshot()
+        ensure_state_ir_emitter_mode(state, SIDE_CONFIG_SNAPSHOT)
         write_side_state(state)
         log("Side-camera view is already ON; reasserting resources.")
     else:
@@ -1248,6 +1394,10 @@ def side_on():
                 led_orig = dict(nv_state["led"])
             else:
                 led_orig = led_snapshot()
+            if nv_active:
+                emitter_orig = inherited_ir_emitter_mode(nv_state, CONFIG_SNAPSHOT)
+            else:
+                emitter_orig = snapshot_ir_emitter_mode()
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"could not snapshot side-camera state: {exc}")
         state = {
@@ -1257,11 +1407,13 @@ def side_on():
             "boot_id": boot_id(),
             "config": config_snap,
             "led": led_orig,
+            "ir_emitter_mode": emitter_orig,
             "hook_pid": None,
             "vrserver_pid": None,
         }
         write_side_state(state)
         log(f"  config snapshot: {config_snap['sha256']}  IR LED before: {led_orig}")
+        log(f"  IR emitter mode before: {ir_emitter_mode_label(emitter_orig['original'])}")
 
     try:
         side_ensure_preload(strict=True)
@@ -1306,6 +1458,11 @@ def side_on():
                 led_reassert_target()
             except Exception:
                 pass
+        prev_mode, mode_changed = force_ir_emitter_enabled()
+        if mode_changed:
+            log(f"  IR emitter mode forced Enabled (was {ir_emitter_mode_label(prev_mode)}).")
+        else:
+            log("  IR emitter mode Enabled.")
         viewer_pid = side_start_viewer()
         h = side_shm_header() or {}
         state = read_side_state() or state
@@ -1337,13 +1494,26 @@ def side_on():
                 except Exception as e2:  # noqa: BLE001
                     log(f"  IR emitter rollback warning: {e2}")
                 try:
+                    if vr_available():
+                        orig_mode, _ = restore_ir_emitter_mode(
+                            state.get("ir_emitter_mode"), SIDE_CONFIG_SNAPSHOT)
+                        log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
+                    else:
+                        log("  SteamVR not reachable; IR emitter mode will restore from config snapshot.")
+                except Exception as e2:  # noqa: BLE001
+                    log(f"  IR emitter mode rollback warning: {e2}")
+                try:
                     cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
                     if cfg:
                         wait_config_settle(quiet=0.6, timeout=4.0)
-                        digest = restore_config_snapshot(cfg.get("sha256"), cfg.get("mode"))
+                        digest = restore_config_snapshot(
+                            cfg.get("sha256"), cfg.get("mode"),
+                            snapshot_path=SIDE_CONFIG_SNAPSHOT)
                         log(f"  config restored byte-for-byte: {digest}")
                 except Exception as e2:  # noqa: BLE001
                     log(f"  config rollback warning: {e2}")
+            else:
+                log("  leaving IR emitter mode Enabled for active Night Vision")
             try:
                 side_ensure_preload(strict=False)
             except Exception as e2:  # noqa: BLE001
@@ -1364,18 +1534,31 @@ def side_off():
     nv_active = nv_is_active()
     if active:
         if nv_active:
-            log("Night Vision is ON; leaving IR emitter, settings and config snapshot to it.")
+            log("Night Vision is ON; leaving IR emitter, emitter mode, settings and "
+                "config snapshot to it.")
         else:
             try:
                 got = led_restore(state.get("led"))
                 log(f"  IR emitter restored: {got}")
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"IR LED restore failed: {exc}")
+            try:
+                if vr_available():
+                    orig_mode, _ = restore_ir_emitter_mode(
+                        state.get("ir_emitter_mode"), SIDE_CONFIG_SNAPSHOT)
+                    log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
+                else:
+                    log("  SteamVR not reachable; IR emitter mode will restore from config snapshot.")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"IR emitter mode restore failed: {exc}")
+                log(f"  IR emitter mode restore warning: {exc}")
             cfg = state.get("config")
             if isinstance(cfg, dict):
                 try:
                     wait_config_settle(quiet=0.8, timeout=5.0)
-                    digest = restore_config_snapshot(cfg.get("sha256"), cfg.get("mode"))
+                    digest = restore_config_snapshot(
+                        cfg.get("sha256"), cfg.get("mode"),
+                        snapshot_path=SIDE_CONFIG_SNAPSHOT)
                     cfg["restored_sha256"] = digest
                     state["config"] = cfg
                     log(f"  Config restored byte-for-byte: sha256 {digest}")
@@ -1421,6 +1604,9 @@ def side_status():
             log(f"  started: {state.get('started_at')}")
             log(f"  config snapshot: {state.get('config', {}).get('sha256')}")
             log(f"  IR LED before: {state.get('led')}")
+            orig_mode = ir_emitter_mode_original(state.get("ir_emitter_mode"),
+                                                  SIDE_CONFIG_SNAPSHOT)
+            log(f"  IR emitter mode before: {ir_emitter_mode_label(orig_mode)}")
         else:
             log(f"  last restored: {state.get('restored_at')}")
     unit_state, pid = side_viewer_status()
@@ -1444,6 +1630,11 @@ def side_status():
             f"({live_ma} mA, target {ir_raw_to_ma(target)} mA / raw {target})")
     except Exception as exc:  # noqa: BLE001
         log(f"  IR LED now: unavailable ({exc})")
+    try:
+        live_mode = vr_get(IR_EMITTER_MODE_KEY, "int")
+        log(f"  IR emitter mode live: {ir_emitter_mode_label(live_mode)}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"  IR emitter mode live: unavailable ({exc})")
     log(f"  config sha256 now: {config_hash()}")
     log(f"  dormant hook drop-in installed: {SIDE_DROPIN.exists()}")
     pos = read_side_positions()
@@ -1901,10 +2092,12 @@ def print_snapshot_summary(orig, label="original"):
     ba = s.get("collisionBounds.CollisionBoundsColorGammaA", {}).get("value")
     per = s.get("collisionBounds.CollisionBoundsGroundPerimeterOn", {}).get("value")
     cat = s.get("steamvr.contentAwareRoomviewMonochromeTint", {}).get("value")
+    em_snap = orig.get("ir_emitter_mode") if isinstance(orig, dict) else None
+    em_orig = ir_emitter_mode_original(em_snap, CONFIG_SNAPSHOT)
     log(f"  {label}: hue={hue} contentAwareTint={cat} boundaryAlpha={ba} "
         f"roomViewBoundaryAlpha={ca} floorPerimeter={per} "
         f"roomView={orig.get('room_view', {}).get('enabled')} "
-        f"irLed={orig.get('led')}")
+        f"irLed={orig.get('led')} irEmitterMode={ir_emitter_mode_label(em_orig)}")
 
 
 def cmd_on():
@@ -1920,14 +2113,20 @@ def cmd_on():
         snap_hue = None
         if isinstance(state.get("settings"), dict):
             snap_hue = snapshot_passthrough_hue(state["settings"])
+        dirty = ensure_state_ir_emitter_mode(state, CONFIG_SNAPSHOT)
         if state.get("version", 1) < 2 or state.get("target_hue_source") != "headset_passthrough":
             if snap_hue is not None:
                 state["target_hue"] = snap_hue
             state["version"] = 2
             state["target_hue_source"] = "headset_passthrough"
+            dirty = True
+        if dirty:
             write_state(state)
         hue = state_target_hue(state)
         led_reassert_target()
+        prev_mode, mode_changed = force_ir_emitter_enabled()
+        if mode_changed:
+            log(f"IR emitter mode forced Enabled (was {ir_emitter_mode_label(prev_mode)}).")
         apply_night_settings(hue)
         roomview_send(True)
         if arcturus_present():
@@ -1969,13 +2168,17 @@ def cmd_on():
             led_orig = dict(side_state["led"])
         else:
             led_orig = led_snapshot()
+        if side_active_at_start:
+            emitter_orig = inherited_ir_emitter_mode(side_state, SIDE_CONFIG_SNAPSHOT)
+        else:
+            emitter_orig = snapshot_ir_emitter_mode()
         arc_state = snapshot_arcturus_camera_source()
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"could not snapshot current SteamVR state: {exc}")
 
     hue = snapshot_passthrough_hue(settings)
     state = {
-        "version": 2,
+        "version": 3,
         "active": True,
         "started_at": now_iso(),
         "boot_id": boot_id(),
@@ -1986,6 +2189,7 @@ def cmd_on():
         "settings": settings,
         "room_view": {"enabled": rv_orig},
         "led": led_orig,
+        "ir_emitter_mode": emitter_orig,
         "arcturus": arc_state,
     }
     write_state(state)
@@ -2003,6 +2207,13 @@ def cmd_on():
     try:
         log(f"Enabling IR emitter (was {led_orig}) ...")
         led_reassert_target()
+        prev_mode, mode_changed = force_ir_emitter_enabled()
+        if mode_changed:
+            log(f"Forcing IR emitter mode Enabled (was {ir_emitter_mode_label(prev_mode)}; "
+                f"restore to {ir_emitter_mode_label(emitter_orig['original'])}) ...")
+        else:
+            log("IR emitter mode already Enabled "
+                f"(restore to {ir_emitter_mode_label(emitter_orig['original'])}) ...")
         log(f"Applying headset passthrough tint (hue {hue:g}), hidden boundary settings, "
             "and content-aware tint off ...")
         apply_night_settings(hue)
@@ -2038,6 +2249,17 @@ def cmd_on():
         except Exception as e2:  # noqa: BLE001
             log(f"  rollback LED warning: {e2}")
         try:
+            if side_active_at_start:
+                log("  leaving IR emitter mode Enabled for the active side-camera view")
+            elif vr_available():
+                orig_mode, _ = restore_ir_emitter_mode(
+                    state.get("ir_emitter_mode"), CONFIG_SNAPSHOT)
+                log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
+            else:
+                log("  SteamVR not reachable; IR emitter mode will restore from config snapshot.")
+        except Exception as e2:  # noqa: BLE001
+            log(f"  rollback IR emitter mode warning: {e2}")
+        try:
             errs = restore_live_settings(settings)
             for e2 in errs:
                 log(f"  rollback setting warning: {e2}")
@@ -2055,11 +2277,14 @@ def cmd_on():
             roomview_send(rv_orig)
         except Exception as e2:  # noqa: BLE001
             log(f"  rollback Room View warning: {e2}")
-        wait_config_settle(quiet=0.6, timeout=4.0)
-        try:
-            restore_config_snapshot(config_snap["sha256"], config_snap.get("mode"))
-        except Exception as e2:  # noqa: BLE001
-            log(f"  rollback config warning: {e2}")
+        if side_active_at_start:
+            log("  leaving config snapshot to the active side-camera view")
+        else:
+            wait_config_settle(quiet=0.6, timeout=4.0)
+            try:
+                restore_config_snapshot(config_snap["sha256"], config_snap.get("mode"))
+            except Exception as e2:  # noqa: BLE001
+                log(f"  rollback config warning: {e2}")
         state["active"] = False
         state["failed_at"] = now_iso()
         state["error"] = str(exc)
@@ -2070,8 +2295,9 @@ def cmd_on():
     log("  - full-screen Room View from the IR tracking cameras")
     log(f"  - monochrome tint copied from headset passthrough (hue {hue:g})")
     log("  - IR emitter enabled")
+    log("  - IR emitter mode Enabled (Auto pulse-width modulation bypassed)")
     log("  - boundary opacity 0, Room View boundary opacity 0, floor perimeter off")
-    log("  - watchdog active (reasserts Room View + LED + settings)")
+    log("  - watchdog active (reasserts Room View + LED + emitter mode + settings)")
     log("  - original SteamVR config snapshot: " + str(CONFIG_SNAPSHOT))
     log("Turn it off with: frame-nightvision off")
     return 0
@@ -2108,6 +2334,28 @@ def restore_everything(state, label="Night vision OFF."):
         else:
             for e in errs:
                 log(f"  setting restore warning: {e}")
+        if side_active:
+            try:
+                prev_mode, mode_changed = force_ir_emitter_enabled()
+                if mode_changed:
+                    log("  IR emitter mode left Enabled for the active side-camera view "
+                        f"(was {ir_emitter_mode_label(prev_mode)}).")
+                else:
+                    log("  IR emitter mode left Enabled for the active side-camera view.")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"IR emitter mode reassert failed: {exc}")
+                log(f"  IR emitter mode reassert warning: {exc}")
+        else:
+            try:
+                orig_mode, mode_changed = restore_ir_emitter_mode(
+                    state.get("ir_emitter_mode"), CONFIG_SNAPSHOT)
+                if mode_changed:
+                    log(f"  IR emitter mode restored: {ir_emitter_mode_label(orig_mode)}.")
+                else:
+                    log(f"  IR emitter mode already {ir_emitter_mode_label(orig_mode)}.")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"IR emitter mode restore failed: {exc}")
+                log(f"  IR emitter mode restore warning: {exc}")
         try:
             arc_errs, arc_msg = restore_arcturus_camera_source(state)
         except Exception as exc:  # noqa: BLE001
@@ -2133,14 +2381,19 @@ def restore_everything(state, label="Night vision OFF."):
                 arc_cs["restore_error"] = "SteamVR not reachable"
                 log("  Arcturus camera source restore skipped: SteamVR not reachable.")
 
-    # Restore the exact pre-activation steamvr.vrsettings file.
-    try:
-        digest = restore_config_snapshot(config_snap.get("sha256"), config_snap.get("mode"))
-        log(f"  Config restored byte-for-byte: sha256 {digest}")
-        config_snap["restored_sha256"] = digest
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"config restore failed: {exc}")
-        log(f"  config restore warning: {exc}")
+    # Restore the exact pre-activation steamvr.vrsettings file once the last
+    # illumination feature is off; side-camera off owns the shared snapshot
+    # while it remains active (it still needs the forced emitter mode).
+    if side_active:
+        log("  Config snapshot left to the active side-camera view.")
+    else:
+        try:
+            digest = restore_config_snapshot(config_snap.get("sha256"), config_snap.get("mode"))
+            log(f"  Config restored byte-for-byte: sha256 {digest}")
+            config_snap["restored_sha256"] = digest
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"config restore failed: {exc}")
+            log(f"  config restore warning: {exc}")
 
     state["active"] = False
     state["restored_at"] = now_iso()
@@ -2204,6 +2457,24 @@ def cmd_status():
             log(f"  SteamVR live now: read failed ({exc})")
         log(f"  Room View mode from vrserver log: "
             f"{'ON' if roomview_current_state() else 'OFF'}")
+        try:
+            live_mode = vr_get(IR_EMITTER_MODE_KEY, "int")
+            note = ""
+            if active and state:
+                orig_mode = ir_emitter_mode_original(state.get("ir_emitter_mode"),
+                                                     CONFIG_SNAPSHOT)
+                note = (f" (forced Enabled while active; restore to "
+                        f"{ir_emitter_mode_label(orig_mode)})")
+            else:
+                ss0 = read_side_state()
+                if ss0 and ss0.get("active"):
+                    orig_mode = ir_emitter_mode_original(ss0.get("ir_emitter_mode"),
+                                                         SIDE_CONFIG_SNAPSHOT)
+                    note = (f" (forced Enabled while active; restore to "
+                            f"{ir_emitter_mode_label(orig_mode)})")
+            log(f"  IR emitter mode now: {ir_emitter_mode_label(live_mode)}{note}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"  IR emitter mode now: unavailable ({exc})")
     else:
         log("  SteamVR live now: not reachable")
     arc_present, _arc_info = read_arcturus_status()
@@ -2262,6 +2533,24 @@ def cmd_ir(action, args):
         live_ma = ir_raw_to_ma(brightness) if brightness > 0 else 0
         log(f"IR floods target: {ir_raw_to_ma(target)} mA (raw {target})")
         log(f"IR floods live: led_state={state} brightness={brightness} ({live_ma} mA)")
+        try:
+            live_mode = vr_get(IR_EMITTER_MODE_KEY, "int")
+            note = ""
+            nv = read_state()
+            side = read_side_state()
+            if nv and nv.get("active"):
+                orig_mode = ir_emitter_mode_original(nv.get("ir_emitter_mode"),
+                                                     CONFIG_SNAPSHOT)
+                note = (f" (forced Enabled while active; restore to "
+                        f"{ir_emitter_mode_label(orig_mode)})")
+            elif side and side.get("active"):
+                orig_mode = ir_emitter_mode_original(side.get("ir_emitter_mode"),
+                                                     SIDE_CONFIG_SNAPSHOT)
+                note = (f" (forced Enabled while active; restore to "
+                        f"{ir_emitter_mode_label(orig_mode)})")
+            log(f"IR emitter mode: live {ir_emitter_mode_label(live_mode)}{note}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"IR emitter mode: unavailable ({exc})")
         return 0
     if action == "reset":
         ma = IR_BRIGHTNESS_DEFAULT_MA
@@ -2277,6 +2566,12 @@ def cmd_ir(action, args):
     raw = write_ir_target_raw(ir_ma_to_raw(ma))
     if ir_feature_active():
         state, brightness = led_reassert_target()
+        try:
+            prev_mode, mode_changed = force_ir_emitter_enabled()
+            if mode_changed:
+                log(f"IR emitter mode forced Enabled (was {ir_emitter_mode_label(prev_mode)}).")
+        except Exception as exc:  # noqa: BLE001
+            log(f"IR emitter mode reassert warning: {exc}")
         log(f"IR floods set to {ir_raw_to_ma(brightness)} mA (raw {brightness}); live."
             f" {state}.")
     else:
@@ -2317,6 +2612,7 @@ def run_watchdog():
     last_preload_error = None
     last_roomview_error = None
     last_led_error = None
+    last_mode_error = None
     last_settings_error = None
     last_arcturus_error = None
     try:
@@ -2325,6 +2621,8 @@ def run_watchdog():
             if not state or not state.get("active"):
                 logmsg("state inactive; watchdog exiting")
                 break
+            if ensure_state_ir_emitter_mode(state, CONFIG_SNAPSHOT):
+                write_state(state)
             # LED reassert
             try:
                 led_reassert_target()
@@ -2334,6 +2632,19 @@ def run_watchdog():
                 if msg != last_led_error:
                     logmsg(f"LED reassert failed: {msg}")
                     last_led_error = msg
+            # IR emitter mode reassert: Enabled bypasses Auto pulse-width
+            # modulation that otherwise dims/shuts off near bright IR sources.
+            try:
+                prev_mode, mode_changed = force_ir_emitter_enabled()
+                if mode_changed:
+                    logmsg("reasserted IR emitter mode Enabled "
+                           f"(was {ir_emitter_mode_label(prev_mode)})")
+                last_mode_error = None
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if msg != last_mode_error:
+                    logmsg(f"IR emitter mode reassert failed: {msg}")
+                    last_mode_error = msg
             # Room View reassert
             try:
                 roomview_send(True)
@@ -2462,7 +2773,10 @@ Commands:
   ir brightness <mA>
            set IR flood brightness from 5 to 160 mA (default 50 mA); saved
            persistently and applied live while Night Vision or side cameras
-           are on, with the watchdog reasserting it if SteamVR resets it
+           are on, with the watchdog reasserting it if SteamVR resets it.
+           While either view is active, driver_cv.infraredEmittersMode is
+           forced Enabled (1) so Auto exposure cannot dim/shut off the
+           floods; the pre-activation mode is restored on off
   ir reset reset IR flood brightness to the 50 mA default
 
 Night Vision keeps SteamVR's Chaperone System itself enabled (steamvr.disableChaperone

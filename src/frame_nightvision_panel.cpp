@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/file.h>
@@ -60,6 +61,9 @@ static constexpr uint32_t TEX_H = 640;
 // Scene IR flood LED (mp3317): 12-bit current code 0..4095 maps linearly to
 // 0..160 mA per side. Four of six channels (two per side) are populated.
 static constexpr const char *IR_LED_DIR = "/sys/class/leds/mp3317-scene-illum-ir";
+static constexpr const char *VRCMD = "/opt/steamvr/bin/linuxarm64/vrcmd";
+static constexpr const char *IR_EMITTER_MODE_KEY = "driver_cv.infraredEmittersMode";
+static constexpr int IR_EMITTER_MODE_ENABLED = 1;
 static constexpr int IR_CURRENT_MAX_MA = 160;
 static constexpr int IR_RAW_MAX = 4095;
 static constexpr int IR_RAW_MIN = 128;      // 5 mA safe nonzero floor
@@ -517,6 +521,119 @@ static bool run_command_quiet(const std::vector<std::string> &args) {
         if (errno != EINTR) return false;
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool run_command_capture(const std::vector<std::string> &args, std::string &out,
+                                int timeout_ms) {
+    out.clear();
+    if (args.empty()) return false;
+    int pfd[2];
+    if (pipe(pfd) != 0) return false;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        std::vector<char *> argv;
+        for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+        argv.push_back(nullptr);
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    close(pfd[1]);
+    if (pid < 0) {
+        close(pfd[0]);
+        return false;
+    }
+    struct pollfd p = {pfd[0], POLLIN, 0};
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    bool timed_out = false;
+    while (true) {
+        auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+        if (remain <= 0) {
+            timed_out = true;
+            break;
+        }
+        int pr = poll(&p, 1, int(remain));
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            timed_out = true;
+            break;
+        }
+        char buf[512];
+        ssize_t n = read(pfd[0], buf, sizeof(buf));
+        if (n > 0) {
+            if (out.size() < 8192) out.append(buf, size_t(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(pfd[0]);
+    if (timed_out) kill(pid, SIGKILL);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) break;
+    }
+    return !timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool read_vrcmd_int(const char *key, int &value) {
+    std::string out;
+    if (!run_command_capture({VRCMD, "--settings-int", key}, out, 1500)) return false;
+    const std::string prefix = std::string(key) + "=";
+    std::istringstream ss(out);
+    std::string line;
+    while (std::getline(ss, line)) {
+        line = trim(line);
+        if (line.rfind(prefix, 0) != 0) continue;
+        try {
+            value = std::stoi(trim(line.substr(prefix.size())));
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// In Auto (2) XRService modulates the IR emitter pulse width with camera
+// exposure, so a nearby IR floodlight drives the emitters off and dark scenes
+// drive them to high beam. Keep the live mode Enabled (1) while either view is
+// active; the backend snapshot/restores the original mode on off.
+static void reassert_panel_ir_emitter_mode() {
+    int mode = -1;
+    if (!read_vrcmd_int(IR_EMITTER_MODE_KEY, mode)) return;
+    if (mode == IR_EMITTER_MODE_ENABLED) return;
+    if (!run_command_quiet({VRCMD, "--set-settings-int", IR_EMITTER_MODE_KEY,
+                            std::to_string(IR_EMITTER_MODE_ENABLED)})) {
+        log_msg("could not reassert IR emitter mode Enabled (live mode was %d)", mode);
+    }
+}
+
+// The backend holds the state-dir lock for the whole on/off/side action; skip
+// reasserting while a command is in flight so a CLI toggle cannot race the
+// panel into undoing the restored LED/mode state.
+static bool backend_command_running() {
+    std::string path = state_dir() + "/lock";
+    int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool busy = flock(fd, LOCK_EX | LOCK_NB) != 0;
+    if (!busy) flock(fd, LOCK_UN);
+    close(fd);
+    return busy;
 }
 
 // Keep the inert XRService preload + systemd drop-in attached to the Night
@@ -2117,12 +2234,18 @@ static std::string truncate_for_footer(const std::string &s, int px) {
 
 static void maybe_reassert_panel_ir(const StateSnapshot &st, bool busy) {
     if (busy || !(st.nv || st.side)) return;
+    if (backend_command_running()) return;
     static auto last = std::chrono::steady_clock::time_point{};
+    static auto last_mode = std::chrono::steady_clock::time_point{};
     auto now = std::chrono::steady_clock::now();
     if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(1)) return;
     last = now;
     if (!apply_ir_live(st.ir_raw, true)) {
         // The backend watchdog or next slider change will retry; avoid log spam.
+    }
+    if (last_mode.time_since_epoch().count() == 0 || now - last_mode >= std::chrono::seconds(5)) {
+        last_mode = now;
+        reassert_panel_ir_emitter_mode();
     }
 }
 
