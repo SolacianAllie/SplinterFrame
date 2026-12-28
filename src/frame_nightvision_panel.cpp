@@ -617,6 +617,22 @@ struct Canvas {
                 if (cov > 0.0f) blend(pxx, py, c, cov);
             }
     }
+
+    // Composite another canvas onto this one at integer coordinates.
+    void composite(const Canvas &src, int dx, int dy, float opacity) {
+        if (opacity <= 0.0f) return;
+        for (int sy = 0; sy < src.h; sy++) {
+            int ty = dy + sy;
+            if (ty < 0 || ty >= h) continue;
+            for (int sx = 0; sx < src.w; sx++) {
+                int tx = dx + sx;
+                if (tx < 0 || tx >= w) continue;
+                const uint8_t *sp = &src.px[(size_t(sy) * size_t(src.w) + size_t(sx)) * 4];
+                if (sp[3] == 0) continue;
+                blend(tx, ty, rgba(sp[0], sp[1], sp[2], (float(sp[3]) / 255.0f) * opacity), 1.0f);
+            }
+        }
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1319,10 +1335,87 @@ static void mask_rounded_icon(Canvas &cv, float x, float y, float w, float h, fl
     }
 }
 
+// Draw the Splinter Frame app icon at any square size. Used both for the real
+// 256 px icon asset and for the oversized, faded tactical watermark that sits
+// behind the dashboard UI.
+static void draw_app_icon(Canvas &icon, float size) {
+    float k = size / 256.0f;
+    icon.clear(rgba(0, 0, 0, 0));
+    icon.vertical_gradient(rgba(4, 10, 6, 1.0f), rgba(0, 0, 0, 1.0f));
+    icon.round_rect(0, 0, size, size, 54.0f * k, rgba(2, 7, 4, 1.0f));
+    draw_frame_headset(icon, size * 0.5f, size * 0.5f, k);
+    icon.round_rect_stroke(1.5f * k, 1.5f * k, 253.0f * k, 253.0f * k, 53.0f * k, 2.5f * k,
+                           rgba(38, 112, 64, 0.9f));
+    mask_rounded_icon(icon, 0.0f, 0.0f, size, size, 54.0f * k);
+}
+
+static void draw_tactical_corner(Canvas &cv, float x, float y, float sx, float sy, float len, float thick,
+                                 const Color &c) {
+    float hx = sx > 0.0f ? x : x - len;
+    float vy = sy > 0.0f ? y : y - len;
+    cv.fill_rect(hx, sy > 0.0f ? y : y - thick, len, thick, c);
+    cv.fill_rect(sx > 0.0f ? x : x - thick, vy, thick, len, c);
+}
+
+static void draw_background(Canvas &cv) {
+    cv.vertical_gradient(rgba(8, 24, 16, 1.0f), rgba(2, 7, 5, 1.0f));
+
+    // Deep green pool behind the watermark plus cool corner shadows.
+    soft_glow_ellipse(cv, 400.0f, 322.0f, 370.0f, 310.0f, rgba(19, 176, 82), 0.14f);
+    soft_glow_ellipse(cv, 60.0f, 40.0f, 260.0f, 200.0f, rgba(22, 120, 66), 0.07f);
+    soft_glow_ellipse(cv, 760.0f, 610.0f, 300.0f, 220.0f, rgba(15, 104, 60), 0.07f);
+
+    // Fine tactical grid with brighter major lines, like a Splinter Cell HUD.
+    const int grid = 40;
+    for (int x = grid; x < cv.w; x += grid) {
+        bool major = (x % (grid * 4)) == 0;
+        cv.fill_rect(float(x), 0.0f, 1.0f, float(cv.h),
+                     major ? rgba(86, 205, 142, 0.065f) : rgba(72, 170, 118, 0.035f));
+    }
+    for (int y = grid; y < cv.h; y += grid) {
+        bool major = (y % (grid * 4)) == 0;
+        cv.fill_rect(0.0f, float(y), float(cv.w), 1.0f,
+                     major ? rgba(86, 205, 142, 0.065f) : rgba(72, 170, 118, 0.035f));
+    }
+
+    // Reticle rings echo the circular IR/camera emitters on the headset.
+    cv.circle_stroke(400.0f, 330.0f, 302.0f, 1.3f, rgba(62, 190, 122, 0.10f));
+    cv.circle_stroke(400.0f, 330.0f, 286.0f, 1.0f, rgba(62, 190, 122, 0.055f));
+
+    // Oversized, faded copy of the actual app icon behind the controls.
+    static const Canvas watermark = [] {
+        Canvas icon(520, 520);
+        draw_app_icon(icon, 520.0f);
+        return icon;
+    }();
+    const int icon_x = (int(cv.w) - watermark.w) / 2;
+    const int icon_y = 84;
+    cv.composite(watermark, icon_x, icon_y, 0.44f);
+
+    // Vignette pulls focus toward the center and keeps the edges stealthy.
+    for (int y = 0; y < cv.h; y++) {
+        float ny = (float(y) + 0.5f - float(cv.h) * 0.5f) / (float(cv.h) * 0.5f);
+        for (int x = 0; x < cv.w; x++) {
+            float nx = (float(x) + 0.5f - float(cv.w) * 0.5f) / (float(cv.w) * 0.5f);
+            float r = std::sqrt(nx * nx + ny * ny);
+            float a = std::max(0.0f, std::min(0.40f, (r - 0.72f) * 0.62f));
+            if (a > 0.0f) cv.blend(x, y, rgba(0, 3, 1, a), 1.0f);
+        }
+    }
+
+    // Subtle HUD corner brackets.
+    const Color bracket = rgba(74, 224, 146, 0.34f);
+    draw_tactical_corner(cv, 12.0f, 12.0f, 1.0f, 1.0f, 22.0f, 2.0f, bracket);
+    draw_tactical_corner(cv, float(cv.w) - 12.0f, 12.0f, -1.0f, 1.0f, 22.0f, 2.0f, bracket);
+    draw_tactical_corner(cv, 12.0f, float(cv.h) - 12.0f, 1.0f, -1.0f, 22.0f, 2.0f, bracket);
+    draw_tactical_corner(cv, float(cv.w) - 12.0f, float(cv.h) - 12.0f, -1.0f, -1.0f, 22.0f, 2.0f, bracket);
+}
+
 static void draw_card(Canvas &cv, float x, float y, float w, float h, bool active) {
-    cv.round_rect(x, y + 3.0f, w, h, 18.0f, rgba(0, 0, 0, 0.22f));
-    cv.round_rect(x, y, w, h, 18.0f, rgba(13, 31, 22, 1.0f));
-    cv.round_rect_stroke(x, y, w, h, 18.0f, 1.2f, rgba(29, 58, 43, 1.0f));
+    cv.round_rect(x, y + 4.0f, w, h, 18.0f, rgba(0, 0, 0, 0.30f));
+    // Slightly translucent panels let the giant icon watermark read through.
+    cv.round_rect(x, y, w, h, 18.0f, rgba(9, 25, 18, 0.76f));
+    cv.round_rect_stroke(x, y, w, h, 18.0f, 1.2f, rgba(52, 104, 77, 0.95f));
     if (active) cv.round_rect(x + 0.5f, y + 24.0f, 4.0f, h - 48.0f, 2.0f, rgba(69, 224, 139, 0.95f));
 }
 
@@ -1408,7 +1501,13 @@ static void draw_slider(Canvas &cv, TextRenderer &tr, const Rect &r, const std::
 
 static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
     Controls ctl;
-    cv.vertical_gradient(rgba(10, 27, 18, 1.0f), rgba(5, 13, 9, 1.0f));
+    // The background is static; build it once and memcpy its pixels per redraw.
+    static const Canvas background = [] {
+        Canvas bg{int(TEX_W), int(TEX_H)};
+        draw_background(bg);
+        return bg;
+    }();
+    cv.px = background.px;
 
     // Header
     tr.draw(cv, 34, 28, "STEAM FRAME", 11, rgba(111, 159, 134, 1.0f), 1, 0);
@@ -1721,12 +1820,7 @@ static bool generate_assets(const std::string &dir) {
     // with six green IR/camera spotlights in the style of Splinter Cell.
     {
         Canvas icon(256, 256);
-        icon.clear(rgba(0, 0, 0, 0));
-        icon.vertical_gradient(rgba(4, 10, 6, 1.0f), rgba(0, 0, 0, 1.0f));
-        icon.round_rect(0, 0, 256, 256, 54, rgba(2, 7, 4, 1.0f));
-        draw_frame_headset(icon, 128.0f, 128.0f, 1.0f);
-        icon.round_rect_stroke(1.5f, 1.5f, 253, 253, 53, 2.5f, rgba(38, 112, 64, 0.9f));
-        mask_rounded_icon(icon, 0.0f, 0.0f, 256.0f, 256.0f, 54.0f);
+        draw_app_icon(icon, 256.0f);
         if (!write_png(dir + "/icon.png", icon)) return false;
     }
 
