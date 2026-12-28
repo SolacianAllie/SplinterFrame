@@ -599,21 +599,35 @@ def xrservice_led_enabled(default):
 
 
 def led_restore(orig):
-    # Restore the exact pre-activation snapshot.  Do not let XRService log
-    # heuristics override it: XRService can log an emitter transition while
-    # Night Vision/side-camera is active, which must not leak past OFF.
+    """Restore normal IR emitter state after Night Vision/side view turns OFF.
+
+    XRService owns the normal emitters-on/off request.  If it turned the
+    emitters on (or off) while our view was active - for example because the
+    headset was put on after Night Vision started - restoring only the old
+    snapshot would leave the hardware out of sync with XRService.  Honour the
+    latest XRService transition when one exists, and fall back to the
+    pre-activation snapshot otherwise.
+    """
     if not isinstance(orig, dict):
         orig = {"enabled": False, "brightness": 0}
-    if bool(orig.get("enabled")):
+    snapshot_enabled = bool(orig.get("enabled"))
+    want_enabled = xrservice_led_enabled(snapshot_enabled)
+    if want_enabled:
         target = int(orig.get("brightness") or DEFAULT_IR_BRIGHTNESS)
+        if target <= 0:
+            target = DEFAULT_IR_BRIGHTNESS
         target = max(1, min(IR_BRIGHTNESS_MAX_RAW, target))
         state, _ = led_read()
         if state.lower() != "enable":
             led_write("led_state", 1)
         return led_apply_current_raw(target)
     # Verified disable order: brightness first, then led_state.
-    led_write("brightness", 0)
-    led_write("led_state", 0)
+    state, _ = led_read()
+    if state.lower() == "enable":
+        led_write("brightness", 0)
+        led_write("led_state", 0)
+    else:
+        led_write("brightness", 0)
     return led_read()
 
 

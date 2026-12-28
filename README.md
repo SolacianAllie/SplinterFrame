@@ -23,7 +23,7 @@ It runs entirely in user space on the Steam Frame's `steamos` account, keeps Ste
 - **IR flood brightness**
   - Controls the scene IR illuminators (both sides, all four populated IR flood LEDs) from **5 mA to 160 mA**; SteamVR's default is 50 mA and 160 mA is the driver/hardware maximum.
   - The saved brightness is applied whenever Night Vision or side cameras turn the emitters on, and the Night Vision watchdog reasserts it if SteamVR resets the LED current.
-  - Turning Night Vision/side cameras off restores the pre-activation LED state, including the original current when the emitters were already on.
+  - Turning Night Vision/side cameras off restores the normal LED state, including the original current when the emitters were already on. If XRService turned the emitters on or off while the view was active (for example when the headset was put on after activation), that latest XRService request is honoured so hardware and XRService stay in sync.
 
 - **Dashboard app**
   - Adds a **Splinter Frame** app to the SteamVR dashboard / quick launch.
