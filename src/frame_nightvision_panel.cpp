@@ -13,6 +13,7 @@
 //   (no args)              run the dashboard overlay (SteamVR auto-launch)
 //   --show                 open the dashboard panel (or start the panel)
 //   --register             register the manifest + enable auto-launch
+//   --unregister           remove the manifest registration + disable auto-launch
 //   --screenshot FILE      render the current UI state to a PNG (no VR needed)
 //   --gen-assets DIR       generate icon.png, header.png, capsule.png
 //   --run-action CODE      run one backend action (used via systemd-run)
@@ -2539,6 +2540,33 @@ static int register_app() {
     return (ae == vr::VRApplicationError_None || ae == vr::VRApplicationError_UnknownApplication) ? 0 : 1;
 }
 
+static int unregister_app() {
+    vr::EVRInitError err = vr::VRInitError_None;
+    vr::VR_Init(&err, vr::VRApplication_Utility);
+    if (err != vr::VRInitError_None) {
+        std::fprintf(stderr, "VR_Init failed: %s\n", vr::VR_GetVRInitErrorAsEnglishDescription(err));
+        return 1;
+    }
+    auto apps = vr::VRApplications();
+    if (!apps) {
+        std::fprintf(stderr, "VRApplications unavailable\n");
+        vr::VR_Shutdown();
+        return 1;
+    }
+    std::string manifest = manifest_path();
+    vr::EVRApplicationError se = apps->SetApplicationAutoLaunch(APP_KEY, false);
+    std::fprintf(stderr, "SetApplicationAutoLaunch(%s, false): %d (%s)\n", APP_KEY, int(se),
+                 apps->GetApplicationsErrorNameFromEnum(se));
+    vr::EVRApplicationError re = apps->RemoveApplicationManifest(manifest.c_str());
+    std::fprintf(stderr, "RemoveApplicationManifest(%s): %d (%s)\n", manifest.c_str(), int(re),
+                 apps->GetApplicationsErrorNameFromEnum(re));
+    vr::VR_Shutdown();
+    auto acceptable = [](vr::EVRApplicationError e) {
+        return e == vr::VRApplicationError_None || e == vr::VRApplicationError_UnknownApplication;
+    };
+    return (acceptable(se) && acceptable(re)) ? 0 : 1;
+}
+
 static bool send_show_request() {
     std::string path = show_socket_path();
     for (int attempt = 0; attempt < 20; attempt++) {
@@ -3161,6 +3189,7 @@ int main(int argc, char **argv) {
 
     bool want_show = false;
     bool want_register = false;
+    bool want_unregister = false;
     std::string screenshot_out;
     std::string demo = "off";
     bool demo_given = false;
@@ -3174,6 +3203,7 @@ int main(int argc, char **argv) {
         std::string a = argv[i];
         if (a == "--show") want_show = true;
         else if (a == "--register") want_register = true;
+        else if (a == "--unregister") want_unregister = true;
         else if (a == "--screenshot" && i + 1 < argc) screenshot_out = argv[++i];
         else if (a == "--demo" && i + 1 < argc) {
             demo = argv[++i];
@@ -3197,6 +3227,9 @@ int main(int argc, char **argv) {
     }
     if (want_register) {
         return register_app();
+    }
+    if (want_unregister) {
+        return unregister_app();
     }
 
     int lock_fd = -1;

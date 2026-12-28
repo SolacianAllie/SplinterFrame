@@ -61,6 +61,8 @@ Night Vision and the side cameras can be used together or independently. Side ca
 | `src/sidecam_shm.h` | Shared-memory layouts between the hook, viewer, and panel (fallback lease, side-camera frames, manual-exposure lease) |
 | `src/sidecam_viewer.cpp` | Vulkan curved-overlay side-camera viewer |
 | `assets/` | SteamVR app manifest, desktop entry, and generated icons |
+| `install.sh` | One-command build, user-space install, preload setup, and dashboard registration |
+| `uninstall.sh` | Restore saved state, unregister the dashboard app, and remove installed files |
 | `Makefile` | Build and user-space install targets |
 
 ## Requirements
@@ -73,26 +75,40 @@ Night Vision and the side cameras can be used together or independently. Side ca
 
 On the Steam Frame, the runtime library is typically available from SteamVR; for building, point `OPENVR_INC` at the directory containing `openvr.h` and `OPENVR_LIBDIR` at the directory containing `libopenvr_api.so`.
 
-## Build
+## Install
+
+From the repository checkout on the Steam Frame, run as `steamos` (not with `sudo`):
+
+```sh
+./install.sh
+```
+
+The installer auto-detects OpenVR's headers and runtime library under `/opt/steamvr`, builds with `make`, and installs into `~/.local`. It also creates the dormant `LD_PRELOAD` drop-in and, when SteamVR is running, registers the dashboard app and enables auto-launch. Restart SteamVR once after installing (and after updating `libsidecam-hook.so`) so `XRService` and `vrcompositor` start with the new hook loaded. The manual-exposure feature requires the matching hook in `XRService`; without it, automatic exposure stays untouched. After that, toggling side cameras, IR floods, or manual exposure does not restart SteamVR.
+
+Installer options:
+
+- `./install.sh --restart-steamvr` — restart `steamvr.service` automatically after installing (when it is running).
+- `./install.sh --no-register` — install files and the preload drop-in without registering the dashboard app.
+- `OPENVR_INC=/path/to/headers OPENVR_LIBDIR=/path/to/lib ./install.sh` — override OpenVR path detection.
+
+If SteamVR was not running during installation, start it and register the dashboard app:
+
+```sh
+~/.local/lib/frame-nightvision-app/frame-nightvision-panel --register
+```
+
+The preload drop-in was already installed before SteamVR started, so the hook loads on that start.
+
+### Manual build and install
 
 ```sh
 make OPENVR_INC=/path/to/openvr/headers OPENVR_LIBDIR=/path/to/openvr/lib
-```
-
-Build outputs go to `build/`:
-
-- `frame-nightvision-panel`
-- `frame-nightvision-camera-source`
-- `sidecam_viewer`
-- `libsidecam-hook.so`
-
-## Install
-
-```sh
 make install OPENVR_INC=/path/to/openvr/headers OPENVR_LIBDIR=/path/to/openvr/lib
 ```
 
-This installs into the user's `~/.local` tree:
+Build outputs go to `build/`: `frame-nightvision-panel`, `frame-nightvision-camera-source`, `sidecam_viewer`, and `libsidecam-hook.so`.
+
+`make install` installs into the user's `~/.local` tree:
 
 - `~/.local/bin/frame-nightvision`
 - `~/.local/lib/frame-nightvision-app/frame-nightvision-panel`
@@ -100,22 +116,35 @@ This installs into the user's `~/.local` tree:
 - `~/.local/lib/frame-nightvision-app/libsidecam-hook.so`
 - `~/.local/lib/frame-sidecam/sidecam_viewer`
 - `~/.local/share/frame-nightvision-app/` (manifest and icons)
+- `~/.local/share/applications/frame-nightvision.desktop`
 
 If `OPENVR_LIBDIR` contains `libopenvr_api.so`, it is copied next to the binaries as well. The binaries use `$ORIGIN` as an RPATH so they find it there.
 
-Register the dashboard app with SteamVR:
+Register the dashboard app with SteamVR and create the permanent dormant preload drop-in:
 
 ```sh
 ~/.local/lib/frame-nightvision-app/frame-nightvision-panel --register
+# or, to create the drop-in without registering:
+~/.local/bin/frame-nightvision side status
 ```
 
-The first time the side-camera feature is enabled, the CLI installs a permanent dormant `LD_PRELOAD` drop-in at:
+The drop-in lives at `~/.config/systemd/user/steamvr.service.d/sidecam.conf`. `install.sh` does both steps automatically.
 
-```text
-~/.config/systemd/user/steamvr.service.d/sidecam.conf
+## Uninstall
+
+From the repository checkout, run as `steamos` (not with `sudo`):
+
+```sh
+./uninstall.sh
 ```
 
-On a fresh install, restart SteamVR once so `XRService` and `vrcompositor` start with the hook loaded. After installing an updated `libsidecam-hook.so`, restart SteamVR once as well so running `XRService`/`vrcompositor` processes load the new build (the manual-exposure feature requires the matching hook in `XRService`; without it, automatic exposure stays untouched). After that, toggling side cameras or manual exposure on/off does not restart SteamVR.
+The uninstaller stops the dashboard panel and background units, runs `frame-nightvision off` and `side off` to restore saved Night Vision/SteamVR state, unregisters the dashboard app, removes the preload drop-in, and deletes the installed binaries, assets, state/snapshots, and saved config. If the backend reports a restore error, it aborts before deleting state/snapshots so settings can be recovered. Use `./uninstall.sh --keep-config` to keep `~/.config/frame-nightvision` and `~/.config/frame-sidecam`, or `--restart-steamvr` to restart SteamVR automatically after uninstalling.
+
+If SteamVR is left running after uninstall, restart it once to unload the preload hook from `XRService` and `vrcompositor`:
+
+```sh
+systemctl --user restart steamvr.service
+```
 
 ## Usage
 
