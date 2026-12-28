@@ -58,6 +58,7 @@ install: all
 	install -m 0755 $(BUILD_DIR)/libsidecam-hook.so $(DESTDIR)$(APPSHARE)/libsidecam-hook.so
 	install -m 0755 $(BUILD_DIR)/sidecam_viewer $(DESTDIR)$(SIDECAMLIB)/sidecam_viewer
 	install -m 0644 assets/icon.png assets/header.png assets/capsule.png $(DESTDIR)$(APPSHARE)/
+	install -m 0644 assets/icon.png $(DESTDIR)$(APPSHARE)/icon-splinterframe.png
 	sed 's#/home/steamos#$(HOME)#g' assets/nightvision.vrmanifest > $(DESTDIR)$(APPSHARE)/nightvision.vrmanifest
 	sed 's#/home/steamos#$(HOME)#g' assets/frame-nightvision.desktop > $(DESTDIR)$(PREFIX)/share/applications/frame-nightvision.desktop
 	@if [ -n "$(OPENVR_LIBDIR)" ] && [ -f "$(OPENVR_LIBDIR)/libopenvr_api.so" ]; then \

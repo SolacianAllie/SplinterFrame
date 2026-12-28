@@ -71,7 +71,7 @@ static std::string sidecam_positions_path() { return home_path(".config/frame-si
 static std::string state_dir() { return home_path(".local/state/frame-nightvision"); }
 static std::string cli_path() { return home_path(".local/bin/frame-nightvision"); }
 static std::string manifest_path() { return asset_dir() + "/nightvision.vrmanifest"; }
-static std::string icon_path() { return asset_dir() + "/icon.png"; }
+static std::string icon_path();
 static std::string panel_log_path() { return state_dir() + "/panel.log"; }
 static std::string action_path() { return state_dir() + "/app-action.json"; }
 static std::string show_socket_path() { return "/tmp/frame-nightvision-panel.sock"; }
@@ -113,6 +113,28 @@ static bool atomic_write(const std::string &path, const std::string &data, mode_
         return false;
     }
     return true;
+}
+
+// SteamVR caches overlay thumbnail images by filename, so replacing icon.png in
+// place can leave the old thumbnail visible. Use a content-addressed copy to
+// give SetOverlayFromFile a fresh path whenever the artwork changes.
+static std::string icon_path() {
+    const std::string source = asset_dir() + "/icon.png";
+    std::string data;
+    if (!read_file(source, data) || data.empty()) return source;
+    uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char c : data) {
+        hash ^= uint64_t(c);
+        hash *= 1099511628211ULL;
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "/icon-%016llx.png", (unsigned long long)hash);
+    const std::string versioned = asset_dir() + name;
+    std::string existing;
+    if (!read_file(versioned, existing) || existing != data) {
+        if (!atomic_write(versioned, data, 0644)) return source;
+    }
+    return versioned;
 }
 
 static void log_init() {
