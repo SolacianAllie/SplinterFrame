@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <linux/videodev2.h>
+#include <link.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -26,6 +27,7 @@
 #define MAX_FD 1024
 
 static int g_is_xr = 0;
+static int g_is_comp = 0;
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
 
@@ -79,6 +81,208 @@ static uint64_t now_monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint32_t now_monotonic_ms32(void) {
+    return (uint32_t)(now_monotonic_ns() / 1000000ull);
+}
+
+/* ------------------------------------------------------------------------- */
+/* vrcompositor fallback presentation
+ *
+ * SteamVR drops rotation-only 3DoF frames out of the system-UI scene graph
+ * pass, which clears the dashboard transform and hides its scene-graph children
+ * while the HMD is in IMU fallback. The panel holds a short shared-memory lease
+ * for the whole fallback while Night Vision or the side mirrors are active
+ * (independently of dashboard visibility) and OpenVR reports
+ * TrackingResult_Fallback_RotationOnly. This preloaded hook then lets
+ * VisitSystemUIRoot accept the fallback tracking state, keeps its normal
+ * relatch/transform pass from being skipped, and uses the normal 6DoF
+ * scene-graph visibility flag while in rotation-only fallback so the dashboard
+ * and side mirrors render again. It does not force continuous relatch or alter
+ * any relatch parameters. All patches are in-memory only, signature checked,
+ * and restored byte-for-byte as soon as the lease is cleared or expires.
+ * Normal 6DoF code paths are unchanged.
+ */
+#define COMP_PATCH_COUNT 6
+static const uint32_t kCompOffsets[COMP_PATCH_COUNT] = {
+    0xf8b04, 0xf8b08, 0xf8b30, 0xf8b3c, 0xf8b40, 0xfdde8,
+};
+static const uint32_t kCompOrig[COMP_PATCH_COUNT] = {
+    0x7100081fu, /* cmp w0, #2 (first state gate) */
+    0x540001e0u, /* b.eq proceed */
+    0x54fffee1u, /* b.ne return (dashboard-mode early return) */
+    0x7100081fu, /* cmp w0, #2 (second state gate) */
+    0x54fffe61u, /* b.ne return */
+    0x3957e800u, /* ldrb w0, [x0, #1530] (visible in 3DoF) */
+};
+static const uint32_t kCompPatched[COMP_PATCH_COUNT] = {
+    0x71000400u, /* subs w0, w0, #1 */
+    0x540001e2u, /* b.cs proceed (accept running and fallback states) */
+    0xd503201fu, /* nop (do not skip the system-UI root pass) */
+    0x71000400u, /* subs w0, w0, #1 */
+    0x54fffe63u, /* b.cc return */
+    0x3957ec00u, /* ldrb w0, [x0, #1531] (use visible-6DoF flag) */
+};
+
+static uintptr_t g_comp_base = 0;
+static int g_comp_patch_ready = 0;
+static NightvisionFallbackCtl *g_fallback_ctl = NULL;
+static pthread_mutex_t g_comp_log_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void comp_log(const char *fmt, ...) {
+    pthread_mutex_lock(&g_comp_log_mu);
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, "/tmp/frame-fallback-hook.log",
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        char buf[352];
+        struct timespec ts = {0, 0};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        int off = snprintf(buf, sizeof(buf), "[frame-fallback %d %lld.%03ld] ",
+                           (int)getpid(), (long long)ts.tv_sec,
+                           (long)(ts.tv_nsec / 1000000L));
+        if (off < 0) off = 0;
+        if (off > (int)sizeof(buf)) off = (int)sizeof(buf);
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(buf + off, sizeof(buf) - (size_t)off, fmt, ap);
+        va_end(ap);
+        if (n > 0) {
+            size_t len = (size_t)off + (size_t)n;
+            if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+            ssize_t ignored = syscall(SYS_write, fd, buf, len);
+            (void)ignored;
+        }
+        syscall(SYS_close, fd);
+    }
+    pthread_mutex_unlock(&g_comp_log_mu);
+}
+
+static int comp_find_main_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    (void)data;
+    if (!info->dlpi_name || info->dlpi_name[0] == '\0') {
+        g_comp_base = (uintptr_t)info->dlpi_addr;
+        return 1;
+    }
+    return 0;
+}
+
+static NightvisionFallbackCtl *comp_try_map_ctl(void) {
+    if (g_fallback_ctl) return g_fallback_ctl;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, NIGHTVISION_FALLBACK_PATH,
+                          O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (syscall(SYS_fstat, fd, &st) != 0) {
+        syscall(SYS_close, fd);
+        return NULL;
+    }
+    if (st.st_size < (off_t)sizeof(NightvisionFallbackCtl)) {
+        if (syscall(SYS_ftruncate, fd, (off_t)sizeof(NightvisionFallbackCtl)) != 0) {
+            syscall(SYS_close, fd);
+            return NULL;
+        }
+    }
+    void *p = (void *)syscall(SYS_mmap, NULL, sizeof(NightvisionFallbackCtl),
+                              PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0);
+    syscall(SYS_close, fd);
+    if (p == MAP_FAILED) return NULL;
+    NightvisionFallbackCtl *c = (NightvisionFallbackCtl *)p;
+    if (c->magic != NIGHTVISION_FALLBACK_MAGIC ||
+        c->version != NIGHTVISION_FALLBACK_VERSION) {
+        c->heartbeat_ms = 0;
+        c->pid = 0;
+        c->version = NIGHTVISION_FALLBACK_VERSION;
+        __atomic_store_n(&c->magic, NIGHTVISION_FALLBACK_MAGIC, __ATOMIC_RELEASE);
+    }
+    g_fallback_ctl = c;
+    return c;
+}
+
+static int comp_write_patch(const uint32_t *words) {
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return 0;
+    uintptr_t lo = UINTPTR_MAX;
+    uintptr_t hi = 0;
+    for (int i = 0; i < COMP_PATCH_COUNT; i++) {
+        uintptr_t p = g_comp_base + kCompOffsets[i];
+        if (p < lo) lo = p;
+        if (p + sizeof(uint32_t) > hi) hi = p + sizeof(uint32_t);
+    }
+    uintptr_t start = lo & ~((uintptr_t)ps - 1u);
+    uintptr_t end = (hi + (uintptr_t)ps - 1u) & ~((uintptr_t)ps - 1u);
+    if (mprotect((void *)start, end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return 0;
+    }
+    for (int i = 0; i < COMP_PATCH_COUNT; i++) {
+        volatile uint32_t *p = (volatile uint32_t *)(g_comp_base + kCompOffsets[i]);
+        __atomic_store_n(p, words[i], __ATOMIC_RELEASE);
+    }
+    __builtin___clear_cache((char *)start, (char *)end);
+    if (mprotect((void *)start, end - start, PROT_READ | PROT_EXEC) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static void *comp_monitor_thread(void *arg) {
+    (void)arg;
+    int patched = 0;
+    int fail_logged = -1;
+    for (;;) {
+        if (!g_fallback_ctl) g_fallback_ctl = comp_try_map_ctl();
+        int active = 0;
+        if (g_fallback_ctl && g_fallback_ctl->magic == NIGHTVISION_FALLBACK_MAGIC &&
+            g_fallback_ctl->version == NIGHTVISION_FALLBACK_VERSION) {
+            uint32_t hb = __atomic_load_n(&g_fallback_ctl->heartbeat_ms, __ATOMIC_ACQUIRE);
+            if (hb != 0) {
+                uint32_t age = now_monotonic_ms32() - hb;
+                active = age <= NIGHTVISION_FALLBACK_LEASE_MS ? 1 : 0;
+            }
+        }
+        if (active != patched) {
+            if (comp_write_patch(active ? kCompPatched : kCompOrig)) {
+                patched = active;
+                fail_logged = -1;
+                comp_log(active ? "fallback patch enabled\n" : "fallback patch restored\n");
+            } else if (fail_logged != active) {
+                fail_logged = active;
+                comp_log("could not mprotect compositor text; fallback %s failed\n",
+                         active ? "enable" : "restore");
+            }
+        }
+        struct timespec ts = {0, 20 * 1000 * 1000L};
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void comp_start_monitor(void) {
+    dl_iterate_phdr(comp_find_main_cb, NULL);
+    if (!g_comp_base) {
+        comp_log("could not find main executable base; fallback disabled\n");
+        return;
+    }
+    for (int i = 0; i < COMP_PATCH_COUNT; i++) {
+        uint32_t cur = __atomic_load_n(
+            (const uint32_t *)(g_comp_base + kCompOffsets[i]), __ATOMIC_ACQUIRE);
+        if (cur != kCompOrig[i]) {
+            comp_log("signature mismatch at +0x%x (got 0x%08x want 0x%08x); fallback disabled\n",
+                     kCompOffsets[i], cur, kCompOrig[i]);
+            return;
+        }
+    }
+    g_comp_patch_ready = 1;
+    g_fallback_ctl = comp_try_map_ctl();
+    pthread_t th;
+    if (pthread_create(&th, NULL, comp_monitor_thread, NULL) != 0) {
+        g_comp_patch_ready = 0;
+        comp_log("could not start monitor thread; fallback disabled\n");
+        return;
+    }
+    pthread_detach(th);
+    comp_log("monitor ready base=%lx\n", (unsigned long)g_comp_base);
 }
 
 static void init_shm(void) {
@@ -147,6 +351,9 @@ __attribute__((constructor)) static void sidecam_init(void) {
             g_is_xr = 1;
             init_shm();
             logmsg("HOOK constructor pid=%d exe=%s\n", getpid(), exe);
+        } else if (strcmp(base, "vrcompositor") == 0) {
+            g_is_comp = 1;
+            comp_start_monitor();
         }
     }
 }

@@ -13,6 +13,14 @@
 #define SIDECAM_STRIDE 640
 #define SIDECAM_FRAME_SIZE (SIDECAM_WIDTH * SIDECAM_HEIGHT)
 
+/* Short-lived lease used by the panel to let the preloaded vrcompositor hook
+ * enable SteamVR's dashboard transform while in rotation-only 3DoF fallback.
+ * heartbeat_ms==0 (or a stale monotonic timestamp) means normal behavior. */
+#define NIGHTVISION_FALLBACK_PATH "/dev/shm/frame-nightvision-fallback"
+#define NIGHTVISION_FALLBACK_MAGIC 0x4642564Eu /* "NVBF" */
+#define NIGHTVISION_FALLBACK_VERSION 1u
+#define NIGHTVISION_FALLBACK_LEASE_MS 1500u
+
 typedef struct {
     volatile uint32_t write_lock;
     volatile uint32_t seq;
@@ -37,5 +45,12 @@ typedef struct {
     uint64_t total_frames[2];
     SidecamCamSlot cams[2]; /* 0 = upper_left /dev/video13, 1 = upper_right /dev/video9 */
 } SidecamShm;
+
+typedef struct {
+    volatile uint32_t magic;
+    volatile uint32_t version;
+    volatile uint32_t heartbeat_ms;
+    volatile uint32_t pid;
+} NightvisionFallbackCtl;
 
 #endif

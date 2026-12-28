@@ -34,7 +34,7 @@ all: $(BUILD_DIR)/frame-nightvision-panel $(BUILD_DIR)/frame-nightvision-camera-
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/frame-nightvision-panel: src/frame_nightvision_panel.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/frame-nightvision-panel: src/frame_nightvision_panel.cpp src/sidecam_shm.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(FREETYPE_ZLIB_CFLAGS) $< -o $@ \
 		$(FREETYPE_ZLIB_LIBS) -lvulkan -lpthread $(LDFLAGS) $(OPENVR_LIBS) $(RPATH_ORIGIN)
 
