@@ -394,11 +394,15 @@ std::string default_vrsettings_path() {
     return "/home/steamos/.config/openvr/config/steamvr.vrsettings";
 }
 
-void make_rgba_lut(double gain, double hue, uint8_t lut[256][4]) {
+constexpr int SIDE_LUT_RAW_SCALE = 16; // 1/16 raw-LSB precision between sensor counts
+constexpr int SIDE_LUT_SIZE = 256 * SIDE_LUT_RAW_SCALE;
+
+void make_rgba_lut(double gain, double hue, uint8_t lut[SIDE_LUT_SIZE][4]) {
     double tr = 1.0, tg = 1.0, tb = 1.0;
     hue_tint_rgb(hue, tr, tg, tb);
-    for (int i = 0; i < 256; i++) {
-        double u = std::min(255.0, double(i) * gain) / 255.0;
+    for (int i = 0; i < SIDE_LUT_SIZE; i++) {
+        double raw = double(i) / double(SIDE_LUT_RAW_SCALE);
+        double u = std::min(255.0, raw * gain) / 255.0;
         // Keep the original contrast so dark areas stay dark; the higher
         // exposure anchor above keeps bright areas/flares near white.
         double v = std::pow(u, 0.60) * 255.0;
@@ -548,29 +552,160 @@ inline uint32_t camera_source_index(int dx, int dy, CameraRotation rot) {
     return uint32_t(sy * SIDECAM_STRIDE + sx);
 }
 
-void blit_rotated(const uint8_t *src, const uint8_t lut[256][4], CameraRotation rot, int dst_x, int dst_y,
-                  int dst_w, int dst_h, std::vector<uint8_t> &rgba) {
-    constexpr int ROT_W = SIDECAM_HEIGHT; // 480
-    constexpr int ROT_H = SIDECAM_WIDTH;  // 640
-    for (int pyi = 0; pyi < dst_h; pyi++) {
-        int dy = pyi * ROT_H / dst_h;
-        uint8_t *row = &rgba[(size_t(dst_y + pyi) * TEX_W + dst_x) * 4];
-        for (int pxi = 0; pxi < dst_w; pxi++) {
-            int dx = pxi * ROT_W / dst_w;
-            uint32_t idx = camera_source_index(dx, dy, rot);
-            memcpy(row + size_t(pxi) * 4, lut[src[idx]], 4);
+// Downsampling uses an exact area average over the source footprint instead of
+// point sampling.  The preview is typically ~3x smaller than the sensor image,
+// so point sampling threw away 8 of every 9 pixels and turned sensor shot noise
+// into sparkle.  Averaging first cuts noise ~3x and also prevents aliasing
+// shimmer while the head moves.
+constexpr int MAX_AXIS_SPAN = 16; // preview scale >= 50% -> at most 7 raw pixels per axis
+struct AxisSpan {
+    int src[MAX_AXIS_SPAN];
+    float w[MAX_AXIS_SPAN];
+    int count = 0;
+};
+
+struct MirrorScratch {
+    int pw = 0;
+    int ph = 0;
+    std::vector<AxisSpan> xs, ys;
+    std::vector<float> boxed, filtered;
+
+    static void build_axis(int src_len, int dst_len, std::vector<AxisSpan> &spans) {
+        spans.resize(size_t(dst_len));
+        for (int d = 0; d < dst_len; d++) {
+            double a = double(d) * double(src_len) / double(dst_len);
+            double b = double(d + 1) * double(src_len) / double(dst_len);
+            int i0 = int(std::floor(a));
+            int i1 = int(std::ceil(b));
+            AxisSpan &sp = spans[size_t(d)];
+            sp.count = 0;
+            double wsum = 0.0;
+            for (int s = i0; s < i1 && sp.count < MAX_AXIS_SPAN; s++) {
+                double lo = std::max(a, double(s));
+                double hi = std::min(b, double(s + 1));
+                if (hi <= lo) continue;
+                sp.src[sp.count] = clamp_int(s, 0, src_len - 1);
+                sp.w[sp.count] = float(hi - lo);
+                wsum += hi - lo;
+                sp.count++;
+            }
+            for (int i = 0; i < sp.count; i++) sp.w[i] = float(double(sp.w[i]) / wsum);
+        }
+    }
+
+    void prepare(int w, int h) {
+        if (w == pw && h == ph) return;
+        pw = w;
+        ph = h;
+        build_axis(SIDECAM_HEIGHT, w, xs); // rotated width = 480
+        build_axis(SIDECAM_WIDTH, h, ys);  // rotated height = 640
+        size_t n = size_t(w) * size_t(h);
+        boxed.resize(n);
+        filtered.resize(n);
+    }
+};
+
+void box_downsample_rotated(const uint8_t *src, CameraRotation rot, const MirrorScratch &sc,
+                            std::vector<float> &out) {
+    const int w = sc.pw;
+    const int h = sc.ph;
+    for (int py = 0; py < h; py++) {
+        const AxisSpan &ys = sc.ys[size_t(py)];
+        float *dst_row = &out[size_t(py) * size_t(w)];
+        for (int px = 0; px < w; px++) {
+            const AxisSpan &xs = sc.xs[size_t(px)];
+            float sum = 0.0f;
+            for (int j = 0; j < ys.count; j++) {
+                int cy = ys.src[j];
+                float wy = ys.w[j];
+                for (int k = 0; k < xs.count; k++) {
+                    uint32_t idx = camera_source_index(xs.src[k], cy, rot);
+                    sum += wy * xs.w[k] * float(src[idx]);
+                }
+            }
+            dst_row[px] = sum;
         }
     }
 }
 
-void render_mirrors(const uint8_t *left, const uint8_t *right, const uint8_t lut_l[256][4],
-                    const uint8_t lut_r[256][4], const PeripheralPositions &pos, std::vector<uint8_t> &rgba) {
+// Edge-preserving 5x5 bilateral filter on the area-averaged preview.  It
+// smooths the remaining dark-room sensor grain without smearing object edges;
+// the range exponent is kept in raw sensor units so the same filter works for
+// both the dim left camera (high display gain) and the brighter right camera.
+void denoise_preview(const float *in, float *out, int w, int h) {
+    constexpr int R = 2;
+    static float spatial[(2 * R + 1) * (2 * R + 1)];
+    static float range_lut[SIDE_LUT_SIZE];
+    static bool init = false;
+    if (!init) {
+        constexpr double sigma_s = 1.4;
+        constexpr double sigma_r = 4.5;
+        for (int dy = -R; dy <= R; dy++) {
+            for (int dx = -R; dx <= R; dx++) {
+                spatial[(dy + R) * (2 * R + 1) + (dx + R)] =
+                    float(std::exp(-double(dx * dx + dy * dy) / (2.0 * sigma_s * sigma_s)));
+            }
+        }
+        for (int i = 0; i < SIDE_LUT_SIZE; i++) {
+            double d = double(i) / double(SIDE_LUT_RAW_SCALE);
+            range_lut[i] = float(std::exp(-(d * d) / (2.0 * sigma_r * sigma_r)));
+        }
+        init = true;
+    }
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            const float c = in[size_t(y) * size_t(w) + size_t(x)];
+            float sum = c * spatial[R * (2 * R + 1) + R];
+            float wsum = spatial[R * (2 * R + 1) + R];
+            for (int dy = -R; dy <= R; dy++) {
+                int yy = y + dy;
+                if (yy < 0) yy = 0;
+                else if (yy >= h) yy = h - 1;
+                const float *row = &in[size_t(yy) * size_t(w)];
+                const float *sw_row = &spatial[(dy + R) * (2 * R + 1)];
+                for (int dx = -R; dx <= R; dx++) {
+                    if (dx == 0 && dy == 0) continue;
+                    int xx = x + dx;
+                    if (xx < 0) xx = 0;
+                    else if (xx >= w) xx = w - 1;
+                    float v = row[xx];
+                    float d = std::fabs(v - c);
+                    int ri = int(d * float(SIDE_LUT_RAW_SCALE) + 0.5f);
+                    if (ri >= SIDE_LUT_SIZE) ri = SIDE_LUT_SIZE - 1;
+                    float wt = sw_row[dx + R] * range_lut[ri];
+                    sum += wt * v;
+                    wsum += wt;
+                }
+            }
+            out[size_t(y) * size_t(w) + size_t(x)] = sum / wsum;
+        }
+    }
+}
+
+void blit_preview(const float *src, const uint8_t lut[SIDE_LUT_SIZE][4], int dst_x, int dst_y, int dst_w,
+                  int dst_h, std::vector<uint8_t> &rgba) {
+    for (int pyi = 0; pyi < dst_h; pyi++) {
+        const float *src_row = &src[size_t(pyi) * size_t(dst_w)];
+        uint8_t *row = &rgba[(size_t(dst_y + pyi) * TEX_W + size_t(dst_x)) * 4];
+        for (int pxi = 0; pxi < dst_w; pxi++) {
+            int idx = int(src_row[pxi] * float(SIDE_LUT_RAW_SCALE) + 0.5f);
+            if (idx < 0) idx = 0;
+            else if (idx >= SIDE_LUT_SIZE) idx = SIDE_LUT_SIZE - 1;
+            memcpy(row + size_t(pxi) * 4, lut[idx], 4);
+        }
+    }
+}
+
+void render_mirrors(const uint8_t *left, const uint8_t *right, const uint8_t lut_l[SIDE_LUT_SIZE][4],
+                    const uint8_t lut_r[SIDE_LUT_SIZE][4], const PeripheralPositions &pos,
+                    MirrorScratch &scratch, std::vector<uint8_t> &rgba) {
     memset(rgba.data(), 0, rgba.size());
     // Upright portrait mirrors, sized by the dashboard scale slider.  The
     // overlay itself is curved in SteamVR so mirror panels near the screen edge
     // wrap toward the headset and angle to face its centre.
     int pw = PREVIEW_BASE_W, ph = PREVIEW_BASE_H;
     preview_size(pos.scale, pw, ph);
+    scratch.prepare(pw, ph);
     int lx = clamp_int(pos.left_x, 0, int(TEX_W) - pw);
     int rx = clamp_int(pos.right_x, 0, int(TEX_W) - pw);
     auto vertical_tex_top = [&](int v) {
@@ -580,11 +715,18 @@ void render_mirrors(const uint8_t *left, const uint8_t *right, const uint8_t lut
     };
     int ly = vertical_tex_top(pos.left_y);
     int ry = vertical_tex_top(pos.right_y);
-    blit_rotated(left, lut_l, CameraRotation::CCW, lx, ly, pw, ph, rgba);
-    blit_rotated(right, lut_r, CameraRotation::CW, rx, ry, pw, ph, rgba);
-    uint8_t border_r = uint8_t(lut_l[255][0] * 3 / 4);
-    uint8_t border_g = uint8_t(lut_l[255][1] * 3 / 4);
-    uint8_t border_b = uint8_t(lut_l[255][2] * 3 / 4);
+    auto draw_camera = [&](const uint8_t *src, CameraRotation rot, const uint8_t lut[SIDE_LUT_SIZE][4],
+                           int x0, int y0) {
+        box_downsample_rotated(src, rot, scratch, scratch.boxed);
+        denoise_preview(scratch.boxed.data(), scratch.filtered.data(), pw, ph);
+        blit_preview(scratch.filtered.data(), lut, x0, y0, pw, ph, rgba);
+    };
+    draw_camera(left, CameraRotation::CCW, lut_l, lx, ly);
+    draw_camera(right, CameraRotation::CW, lut_r, rx, ry);
+    constexpr int WHITE_IDX = 255 * SIDE_LUT_RAW_SCALE;
+    uint8_t border_r = uint8_t(lut_l[WHITE_IDX][0] * 3 / 4);
+    uint8_t border_g = uint8_t(lut_l[WHITE_IDX][1] * 3 / 4);
+    uint8_t border_b = uint8_t(lut_l[WHITE_IDX][2] * 3 / 4);
     auto draw_border = [&](int x0, int y0) {
         for (int pyi = 0; pyi < ph; pyi++) {
             for (int pxi = 0; pxi < pw; pxi++) {
@@ -735,13 +877,14 @@ int main(int argc, char **argv) {
     bool has_left = false, has_right = false;
     ExposureSelector select_l, select_r;
     GainState gain_l, gain_r;
-    uint8_t lut_l[256][4], lut_r[256][4];
-    for (int i = 0; i < 256; i++) {
+    uint8_t lut_l[SIDE_LUT_SIZE][4], lut_r[SIDE_LUT_SIZE][4];
+    for (int i = 0; i < SIDE_LUT_SIZE; i++) {
         lut_l[i][0] = lut_r[i][0] = 0;
         lut_l[i][1] = lut_r[i][1] = 0;
         lut_l[i][2] = lut_r[i][2] = 0;
         lut_l[i][3] = lut_r[i][3] = 255;
     }
+    MirrorScratch render_scratch;
     bool need_upload = false;
     PeripheralPositions positions;
     auto apply_positions_file = [&]() {
@@ -820,7 +963,7 @@ int main(int argc, char **argv) {
             if (test_pattern) {
                 fill_test_pattern(rgba);
             } else {
-                render_mirrors(left.data(), right.data(), lut_l, lut_r, positions, rgba);
+                render_mirrors(left.data(), right.data(), lut_l, lut_r, positions, render_scratch, rgba);
             }
             auto pe2 = vk.present(overlay, rgba.data());
             if (pe2 != vr::VROverlayError_None) fprintf(stderr, "present err=%d\n", int(pe2));
