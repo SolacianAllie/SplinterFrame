@@ -23,6 +23,7 @@ side cameras does not require restarting SteamVR.
 
 Usage: frame-nightvision on|off|toggle|status
        frame-nightvision side [on|off|toggle|status|position [reset|left <x> <y>|right <x> <y>|scale <percent>]]
+       frame-nightvision ir [status|brightness <5-160 mA>|reset]
 """
 
 import base64
@@ -56,6 +57,7 @@ SIDE_VIEWER_LOG = STATE_DIR / "sidecam-viewer.log"
 SIDE_VIEWER_UNIT = "frame-sidecam-viewer.service"
 SIDE_VIEWER_UNIT_NAME = "frame-sidecam-viewer"
 SIDE_POSITION_FILE = HOME / ".config/frame-sidecam/positions"
+IR_BRIGHTNESS_FILE = HOME / ".config/frame-nightvision/ir-brightness"
 SIDE_DROPIN = HOME / ".config/systemd/user/steamvr.service.d/sidecam.conf"
 SIDE_HOOK = HOME / ".local/lib/frame-nightvision-app/libsidecam-hook.so"
 SIDE_HOOK_BACKUP = HOME / ".local/share/frame-nightvision-app/libsidecam-hook.so"
@@ -96,13 +98,21 @@ ARCTURUS_I2C_DIR = Path("/sys/bus/i2c/devices")
 VR_CAMERA_STATE_SIZE = 0x6200
 VR_CAMERA_CONFIG_KEYS = ("enabled", "stereo", "rgb", "disable_devignetting", "sharpening")
 LED_DIR = Path("/sys/class/leds/mp3317-scene-illum-ir")
+LED_CURRENT_FILE = LED_DIR / "Current Set" / "led_current"
+IR_BRIGHTNESS_MAX_RAW = 4095       # 12-bit current code, driver max_brightness
+IR_CURRENT_MAX_MA = 160            # 4095 raw maps to 160 mA per side (4 IR floods)
+IR_BRIGHTNESS_MIN_MA = 5           # safe nonzero floor so tracking/Room View stays usable
+IR_BRIGHTNESS_MAX_MA = IR_CURRENT_MAX_MA
+IR_BRIGHTNESS_DEFAULT_MA = 50
+IR_BRIGHTNESS_MIN_RAW = ((IR_BRIGHTNESS_MIN_MA * IR_BRIGHTNESS_MAX_RAW +
+                          IR_CURRENT_MAX_MA // 2) // IR_CURRENT_MAX_MA)
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 PGREP = "/usr/bin/pgrep"
 
 WATCHDOG_UNIT = "frame-nightvision-watchdog.service"
 TARGET_HUE = 0.33  # fallback only; normal use copies the pre-activation hue
-DEFAULT_IR_BRIGHTNESS = 1279
+DEFAULT_IR_BRIGHTNESS = 1279       # = 50 mA, SteamVR's pre-activation default
 ROOMVIEW_PORT = 27062
 ROOMVIEW_TARGET = "vrcompositor_systemlayer"
 LOOP_INTERVAL = 1.0
@@ -476,10 +486,62 @@ def led_read():
     return state, brightness
 
 
+def ir_ma_to_raw(ma):
+    ma = int(ma)
+    if ma < IR_BRIGHTNESS_MIN_MA or ma > IR_BRIGHTNESS_MAX_MA:
+        raise ValueError(f"IR brightness must be between {IR_BRIGHTNESS_MIN_MA} and "
+                         f"{IR_BRIGHTNESS_MAX_MA} mA")
+    return (ma * IR_BRIGHTNESS_MAX_RAW + IR_CURRENT_MAX_MA // 2) // IR_CURRENT_MAX_MA
+
+
+def ir_raw_to_ma(raw):
+    raw = int(raw)
+    if raw <= 0:
+        return 0
+    ma = (raw * IR_CURRENT_MAX_MA + IR_BRIGHTNESS_MAX_RAW // 2) // IR_BRIGHTNESS_MAX_RAW
+    return max(1, min(IR_BRIGHTNESS_MAX_MA, ma))
+
+
+def ir_clamp_raw(raw):
+    return max(IR_BRIGHTNESS_MIN_RAW, min(IR_BRIGHTNESS_MAX_RAW, int(raw)))
+
+
+def ir_target_raw():
+    try:
+        raw = int(IR_BRIGHTNESS_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return DEFAULT_IR_BRIGHTNESS
+    return ir_clamp_raw(raw)
+
+
+def write_ir_target_raw(raw):
+    raw = ir_clamp_raw(raw)
+    _atomic_write_text(IR_BRIGHTNESS_FILE, f"{raw}\n", mode=0o644)
+    return raw
+
+
 def led_snapshot():
     state, brightness = led_read()
     return {"led_state": state, "brightness": brightness,
             "enabled": state.lower() == "enable" and brightness > 0}
+
+
+def led_apply_current_raw(raw):
+    """Set both scene IR flood current channels live via the mp3317 driver."""
+    raw = int(raw)
+    if raw < 1 or raw > IR_BRIGHTNESS_MAX_RAW:
+        raise RuntimeError(f"IR brightness code out of range: {raw}")
+    try:
+        with open(LED_CURRENT_FILE, "w", encoding="ascii") as f:
+            f.write(f"{raw} {raw}\n")
+    except OSError as exc:
+        raise RuntimeError(f"could not set IR brightness: {exc}")
+    state, brightness = led_read()
+    if state.lower() != "enable" or brightness != raw:
+        raise RuntimeError(
+            f"IR brightness did not apply (state={state!r}, brightness={brightness}, "
+            f"wanted={raw})")
+    return state, brightness
 
 
 def led_ensure_on():
@@ -488,10 +550,26 @@ def led_ensure_on():
         led_write("led_state", 1)
         state, brightness = led_read()
     if brightness <= 0:
+        if state.lower() == "enable":
+            return led_apply_current_raw(ir_target_raw())
         led_write("brightness", DEFAULT_IR_BRIGHTNESS)
         state, brightness = led_read()
     if state.lower() != "enable" or brightness <= 0:
         raise RuntimeError(f"IR LED did not enable (state={state!r}, brightness={brightness})")
+    return state, brightness
+
+
+def led_reassert_target():
+    """Enable the IR floods if needed and enforce the saved user brightness."""
+    target = ir_target_raw()
+    state, brightness = led_read()
+    if state.lower() != "enable":
+        led_write("led_state", 1)
+        state, brightness = led_read()
+    if state.lower() != "enable":
+        raise RuntimeError(f"IR LED did not enable (state={state!r}, brightness={brightness})")
+    if brightness != target or brightness <= 0:
+        return led_apply_current_raw(target)
     return state, brightness
 
 
@@ -527,11 +605,12 @@ def led_restore(orig):
     if not isinstance(orig, dict):
         orig = {"enabled": False, "brightness": 0}
     if bool(orig.get("enabled")):
-        led_write("led_state", 1)
         target = int(orig.get("brightness") or DEFAULT_IR_BRIGHTNESS)
-        if target > 0:
-            led_write("brightness", target)
-        return led_read()
+        target = max(1, min(IR_BRIGHTNESS_MAX_RAW, target))
+        state, _ = led_read()
+        if state.lower() != "enable":
+            led_write("led_state", 1)
+        return led_apply_current_raw(target)
     # Verified disable order: brightness first, then led_state.
     led_write("brightness", 0)
     led_write("led_state", 0)
@@ -1101,7 +1180,7 @@ def side_reassert_nv():
     if not nv_is_active():
         return
     try:
-        led_ensure_on()
+        led_reassert_target()
     except Exception as exc:  # noqa: BLE001
         log(f"  side camera: LED reassert warning: {exc}")
     try:
@@ -1206,11 +1285,11 @@ def side_on():
             log("  SteamVR dashboard UI not detected yet; starting viewer isolated.")
         side_reassert_nv()
         if not nv_is_active():
-            led_ensure_on()
+            led_reassert_target()
         else:
             # Night Vision owns the LED, but keeping it on is shared behavior.
             try:
-                led_ensure_on()
+                led_reassert_target()
             except Exception:
                 pass
         viewer_pid = side_start_viewer()
@@ -1345,7 +1424,10 @@ def side_status():
     log(f"  Night Vision: {'ON' if nv_is_active() else 'OFF'}")
     try:
         ls, lb = led_read()
-        log(f"  IR LED now: led_state={ls} brightness={lb}")
+        target = ir_target_raw()
+        live_ma = ir_raw_to_ma(lb) if lb > 0 else 0
+        log(f"  IR LED now: led_state={ls} brightness={lb} "
+            f"({live_ma} mA, target {ir_raw_to_ma(target)} mA / raw {target})")
     except Exception as exc:  # noqa: BLE001
         log(f"  IR LED now: unavailable ({exc})")
     log(f"  config sha256 now: {config_hash()}")
@@ -1831,7 +1913,7 @@ def cmd_on():
             state["target_hue_source"] = "headset_passthrough"
             write_state(state)
         hue = state_target_hue(state)
-        led_ensure_on()
+        led_reassert_target()
         apply_night_settings(hue)
         roomview_send(True)
         if arcturus_present():
@@ -1906,7 +1988,7 @@ def cmd_on():
 
     try:
         log(f"Enabling IR emitter (was {led_orig}) ...")
-        led_ensure_on()
+        led_reassert_target()
         log(f"Applying headset passthrough tint (hue {hue:g}), hidden boundary settings, "
             "and content-aware tint off ...")
         apply_night_settings(hue)
@@ -2148,6 +2230,47 @@ def cmd_status():
     return 0
 
 
+def ir_feature_active():
+    """Whether Night Vision or side cameras currently own the IR emitters."""
+    state = read_state()
+    nv = bool(state and state.get("active")
+              and (not state.get("boot_id") or state.get("boot_id") == boot_id()))
+    side = read_side_state()
+    side_active = bool(side and side.get("active")
+                       and (not side.get("boot_id") or side.get("boot_id") == boot_id()))
+    return nv or side_active
+
+
+def cmd_ir(action, args):
+    if action == "status":
+        target = ir_target_raw()
+        state, brightness = led_read()
+        live_ma = ir_raw_to_ma(brightness) if brightness > 0 else 0
+        log(f"IR floods target: {ir_raw_to_ma(target)} mA (raw {target})")
+        log(f"IR floods live: led_state={state} brightness={brightness} ({live_ma} mA)")
+        return 0
+    if action == "reset":
+        ma = IR_BRIGHTNESS_DEFAULT_MA
+    else:
+        try:
+            ma = int(args[0])
+        except (TypeError, ValueError):
+            raise RuntimeError(f"IR brightness must be an integer from "
+                               f"{IR_BRIGHTNESS_MIN_MA} to {IR_BRIGHTNESS_MAX_MA} mA")
+    if ma < IR_BRIGHTNESS_MIN_MA or ma > IR_BRIGHTNESS_MAX_MA:
+        raise RuntimeError(f"IR brightness must be between {IR_BRIGHTNESS_MIN_MA} and "
+                           f"{IR_BRIGHTNESS_MAX_MA} mA")
+    raw = write_ir_target_raw(ir_ma_to_raw(ma))
+    if ir_feature_active():
+        state, brightness = led_reassert_target()
+        log(f"IR floods set to {ir_raw_to_ma(brightness)} mA (raw {brightness}); live."
+            f" {state}.")
+    else:
+        log(f"IR floods set to {ma} mA (raw {raw}); applies while Night Vision or "
+            "side cameras are on.")
+    return 0
+
+
 def cmd_toggle():
     state = read_state()
     if state and state.get("active"):
@@ -2190,7 +2313,7 @@ def run_watchdog():
                 break
             # LED reassert
             try:
-                led_ensure_on()
+                led_reassert_target()
                 last_led_error = None
             except Exception as exc:  # noqa: BLE001
                 msg = str(exc)
@@ -2320,6 +2443,14 @@ Commands:
   side position [status|reset|left <x> <y>|right <x> <y>|scale <percent>]
            show, reset, move or resize the side-camera mirrors
 
+  ir [status]
+           show the saved IR flood brightness and live LED current
+  ir brightness <mA>
+           set IR flood brightness from 5 to 160 mA (default 50 mA); saved
+           persistently and applied live while Night Vision or side cameras
+           are on, with the watchdog reasserting it if SteamVR resets it
+  ir reset reset IR flood brightness to the 50 mA default
+
 Night Vision keeps SteamVR's Chaperone System itself enabled (steamvr.disableChaperone
 is untouched) because Steam Frame draws its own walls when it is switched off;
 instead the boundary opacities are set to 0 and the floor perimeter is off.
@@ -2340,6 +2471,8 @@ def main(argv):
     cmd = argv[1]
     side_cmd = None
     side_args = []
+    ir_cmd = None
+    ir_args = []
     if cmd == "side":
         if len(argv) == 2:
             side_cmd = "status"
@@ -2354,6 +2487,24 @@ def main(argv):
             print(f"too many arguments for side {side_cmd}\n", file=sys.stderr)
             print(USAGE, end="", file=sys.stderr)
             return 2
+    elif cmd == "ir":
+        if len(argv) == 2:
+            ir_cmd = "status"
+        else:
+            ir_cmd = argv[2]
+            ir_args = argv[3:]
+        if ir_cmd not in ("status", "brightness", "reset"):
+            print(f"unknown ir command: {ir_cmd}\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+        if ir_cmd in ("status", "reset") and ir_args:
+            print(f"too many arguments for ir {ir_cmd}\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+        if ir_cmd == "brightness" and len(ir_args) != 1:
+            print("ir brightness needs one value in mA\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
     else:
         if len(argv) != 2 or cmd not in ("on", "off", "toggle", "status"):
             if len(argv) != 2:
@@ -2363,7 +2514,8 @@ def main(argv):
             print(USAGE, end="", file=sys.stderr)
             return 2
 
-    is_status = (cmd == "status") or (cmd == "side" and side_cmd == "status")
+    is_status = ((cmd == "status") or (cmd == "side" and side_cmd == "status")
+                 or (cmd == "ir" and ir_cmd == "status"))
     try:
         with Lock(timeout=3.0 if is_status else 12.0):
             # Self-heal the permanent dormant preload owned by the Night Vision app.
@@ -2376,6 +2528,8 @@ def main(argv):
                 log(f"Side-camera hook preload check warning: {exc}")
             if cmd == "status":
                 return cmd_status()
+            if cmd == "ir":
+                return cmd_ir(ir_cmd, ir_args)
             if cmd == "side" and side_cmd == "status":
                 return side_status()
             if cmd == "side" and side_cmd == "position":

@@ -4,8 +4,9 @@
 //
 // A small SteamVR dashboard overlay ("Splinter Frame") that toggles the existing
 // frame-nightvision backend (Room View Night Vision and the upper side-camera
-// view). It only calls /home/steamos/.local/bin/frame-nightvision; all config
-// snapshots and restore logic stay in that backend.
+// view) through /home/steamos/.local/bin/frame-nightvision. Config snapshots and
+// restore logic stay in that backend; sliders persist their live UI settings
+// directly and the backend watchdog reasserts IR flood brightness.
 //
 // Modes:
 //   (no args)              run the dashboard overlay (SteamVR auto-launch)
@@ -56,6 +57,16 @@ static constexpr const char *PANEL_NAME = "Splinter Frame";
 static constexpr uint32_t TEX_W = 800;
 static constexpr uint32_t TEX_H = 640;
 
+// Scene IR flood LED (mp3317): 12-bit current code 0..4095 maps linearly to
+// 0..160 mA per side. Four of six channels (two per side) are populated.
+static constexpr const char *IR_LED_DIR = "/sys/class/leds/mp3317-scene-illum-ir";
+static constexpr int IR_CURRENT_MAX_MA = 160;
+static constexpr int IR_RAW_MAX = 4095;
+static constexpr int IR_RAW_MIN = 128;      // 5 mA safe nonzero floor
+static constexpr int IR_MA_MIN = 5;
+static constexpr int IR_MA_MAX = 160;
+static constexpr int IR_RAW_DEFAULT = 1279; // 50 mA SteamVR default
+
 static std::string g_home = "/home/steamos";
 static volatile sig_atomic_t g_stop = 0;
 static FILE *g_log = nullptr;
@@ -68,6 +79,7 @@ static std::string app_lib_dir() { return home_path(".local/lib/frame-nightvisio
 static std::string sidecam_hook_path() { return app_lib_dir() + "/libsidecam-hook.so"; }
 static std::string sidecam_dropin_path() { return home_path(".config/systemd/user/steamvr.service.d/sidecam.conf"); }
 static std::string sidecam_positions_path() { return home_path(".config/frame-sidecam/positions"); }
+static std::string ir_brightness_path() { return home_path(".config/frame-nightvision/ir-brightness"); }
 static std::string state_dir() { return home_path(".local/state/frame-nightvision"); }
 static std::string cli_path() { return home_path(".local/bin/frame-nightvision"); }
 static std::string manifest_path() { return asset_dir() + "/nightvision.vrmanifest"; }
@@ -405,6 +417,81 @@ static bool write_side_positions(const SidePositions &p) {
     SidePositions clean = p;
     clamp_side_positions(clean);
     return atomic_write(sidecam_positions_path(), side_positions_text(clean), 0644);
+}
+
+// Convert between the UI's milliamps and the mp3317 driver's 12-bit code.
+static int ir_raw_to_ma(int raw) {
+    if (raw <= 0) return 0;
+    int ma = (raw * IR_CURRENT_MAX_MA + IR_RAW_MAX / 2) / IR_RAW_MAX;
+    return clamp_pos(ma, 1, IR_CURRENT_MAX_MA);
+}
+
+static int ir_ma_to_raw(int ma) {
+    ma = clamp_pos(ma, IR_MA_MIN, IR_MA_MAX);
+    return (ma * IR_RAW_MAX + IR_CURRENT_MAX_MA / 2) / IR_CURRENT_MAX_MA;
+}
+
+static int read_ir_raw() {
+    std::string text;
+    if (!read_file(ir_brightness_path(), text)) return IR_RAW_DEFAULT;
+    try {
+        int raw = std::stoi(trim(text));
+        return clamp_pos(raw, IR_RAW_MIN, IR_RAW_MAX);
+    } catch (...) {
+        return IR_RAW_DEFAULT;
+    }
+}
+
+static bool write_ir_raw(int raw) {
+    raw = clamp_pos(raw, IR_RAW_MIN, IR_RAW_MAX);
+    return atomic_write(ir_brightness_path(), std::to_string(raw) + "\n", 0644);
+}
+
+// The mp3317 driver ignores its standard brightness attribute while the
+// emitters are enabled; its "Current Set/led_current" attribute takes
+// "<left> <right>" 12-bit codes and updates the live current immediately.
+static bool apply_ir_live(int raw, bool feature_active) {
+    if (!feature_active) return true; // preference saved for next activation
+    std::string state;
+    if (!read_file(std::string(IR_LED_DIR) + "/led_state", state)) return false;
+    if (trim(state) != "Enable") return true; // watchdog will apply when LED turns on
+    std::string live;
+    if (read_file(std::string(IR_LED_DIR) + "/brightness", live)) {
+        try {
+            if (std::stoi(trim(live)) == raw) return true;
+        } catch (...) {
+        }
+    }
+    const std::string path = std::string(IR_LED_DIR) + "/Current Set/led_current";
+    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        log_msg("could not open IR LED current control: %s", std::strerror(errno));
+        return false;
+    }
+    std::string value = std::to_string(raw) + " " + std::to_string(raw) + "\n";
+    const char *p = value.data();
+    size_t left = value.size();
+    bool ok = true;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n <= 0) {
+            ok = false;
+            break;
+        }
+        p += n;
+        left -= size_t(n);
+    }
+    close(fd);
+    if (!ok) {
+        log_msg("could not write IR LED current control: %s", std::strerror(errno));
+        return false;
+    }
+    if (!read_file(std::string(IR_LED_DIR) + "/brightness", live)) return false;
+    try {
+        return std::stoi(trim(live)) == raw;
+    } catch (...) {
+        return false;
+    }
 }
 
 static bool run_command_quiet(const std::vector<std::string> &args) {
@@ -1008,6 +1095,7 @@ enum ControlId {
     CTL_SLIDER_EDGE,
     CTL_SLIDER_VERTICAL,
     CTL_SLIDER_SCALE,
+    CTL_SLIDER_IR,
 };
 
 static bool is_slider_control(ControlId id) {
@@ -1020,9 +1108,10 @@ struct Rect {
 };
 
 struct Controls {
-    Rect nv{556, 125, 188, 58};
+    Rect nv{556, 111, 188, 48};
     Rect side{556, 247, 188, 58};
     Rect reset_pos{630, 422, 112, 24};
+    Rect slider_ir{58, 166, 684, 30};
     Rect slider_edge{58, 460, 684, 30};
     Rect slider_vertical{58, 494, 684, 30};
     Rect slider_scale{58, 528, 684, 30};
@@ -1168,9 +1257,18 @@ static int slider_value_from_mouse(const Controls &c, const SidePositions &p, Co
     return int(std::lround(lo + t * float(hi - lo)));
 }
 
+static int ir_value_from_mouse(const Rect &r, float mx) {
+    float x0 = 0, x1 = 0;
+    slider_track_bounds(r, x0, x1);
+    float t = (mx - x0) / std::max(1.0f, x1 - x0);
+    t = std::max(0.0f, std::min(1.0f, t));
+    return int(std::lround(IR_MA_MIN + t * float(IR_MA_MAX - IR_MA_MIN)));
+}
+
 static ControlId hit_control(const Controls &c, float x, float y) {
     if (c.nv.contains(x, y)) return CTL_NV;
     if (c.side.contains(x, y)) return CTL_SIDE;
+    if (c.slider_ir.contains(x, y)) return CTL_SLIDER_IR;
     if (c.reset_pos.contains(x, y)) return CTL_RESET_POS;
     if (c.slider_edge.contains(x, y)) return CTL_SLIDER_EDGE;
     if (c.slider_vertical.contains(x, y)) return CTL_SLIDER_VERTICAL;
@@ -1196,6 +1294,7 @@ struct UiModel {
     bool nv = false;
     bool side = false;
     SidePositions pos;
+    int ir_raw = IR_RAW_DEFAULT;
     bool busy = false;
     float phase = 0.0f;
     ControlId hover = CTL_NONE;
@@ -1203,6 +1302,20 @@ struct UiModel {
     StatusKind status_kind = STATUS_IDLE;
     std::string status_text = "Ready";
 };
+
+static void apply_ir_ma(UiModel &m, int ma, bool &dirty) {
+    int raw = ir_ma_to_raw(ma);
+    if (raw == m.ir_raw) return;
+    if (!write_ir_raw(raw)) {
+        log_msg("could not save IR brightness preference");
+        return;
+    }
+    m.ir_raw = raw;
+    dirty = true;
+    if (!apply_ir_live(raw, m.nv || m.side)) {
+        log_msg("IR brightness saved, live apply deferred/failed (raw=%d)", raw);
+    }
+}
 
 static std::string upper_ascii(std::string s) {
     for (char &c : s)
@@ -1515,14 +1628,17 @@ static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
     tr.draw(cv, 34, 62, "Splinter Frame", 37, rgba(240, 255, 245, 1.0f), 1, 0);
     cv.fill_rect(32, 84, 736, 1.4f, rgba(27, 53, 40, 1.0f));
 
-    // Card 1: Room View Night Vision
+    // Card 1: Room View Night Vision + IR flood brightness
     draw_card(cv, 32, 98, 736, 112, m.nv);
-    tr.draw(cv, 58, 127, "Room View Night Vision", 23, rgba(242, 255, 246, 1.0f), 1, 0);
+    tr.draw(cv, 58, 124, "Room View Night Vision", 23, rgba(242, 255, 246, 1.0f), 1, 0);
     int nv_title_w = tr.width(1, 23, "Room View Night Vision");
-    draw_badge(cv, tr, 58 + float(nv_title_w) + 14, 127, m.nv);
-    tr.draw(cv, 58, 161, "Full-screen IR room view, hidden boundary and IR emitter", 14, rgba(143, 175, 159, 1.0f), 0, 0);
+    draw_badge(cv, tr, 58 + float(nv_title_w) + 14, 124, m.nv);
+    tr.draw(cv, 58, 149, "Full-screen IR room view, hidden boundary and IR emitter", 14, rgba(143, 175, 159, 1.0f), 0, 0);
     draw_action_button(cv, tr, ctl.nv, m.nv ? "Turn off" : "Turn on", m.nv, m.hover == CTL_NV, m.pressed == CTL_NV,
                        !m.busy);
+    bool ir_enabled = (m.nv || m.side) && !m.busy;
+    draw_slider(cv, tr, ctl.slider_ir, "IR brightness", ir_raw_to_ma(m.ir_raw), IR_MA_MIN, IR_MA_MAX, " mA",
+                m.hover == CTL_SLIDER_IR, m.pressed == CTL_SLIDER_IR, ir_enabled);
 
     // Card 2: Side cameras
     draw_card(cv, 32, 220, 736, 112, m.side);
@@ -1764,6 +1880,7 @@ struct StateSnapshot {
     bool nv = false;
     bool side = false;
     SidePositions pos;
+    int ir_raw = IR_RAW_DEFAULT;
 };
 
 static StateSnapshot read_backend_state() {
@@ -1774,6 +1891,7 @@ static StateSnapshot read_backend_state() {
         json_get_bool(text, "active", s.side);
     }
     s.pos = read_side_positions();
+    s.ir_raw = read_ir_raw();
     return s;
 }
 
@@ -1960,7 +2078,9 @@ static int screenshot_mode(const std::string &out, const std::string &demo, cons
     m.nv = snap.nv;
     m.side = snap.side;
     m.pos = snap.pos;
+    m.ir_raw = snap.ir_raw;
     if (hover_name == "nv") m.hover = CTL_NV;
+    else if (hover_name == "ir") m.hover = CTL_SLIDER_IR;
     else if (hover_name == "side") m.hover = CTL_SIDE;
     else if (hover_name == "reset") m.hover = CTL_RESET_POS;
     else if (hover_name == "edge" || hover_name == "lx") m.hover = CTL_SLIDER_EDGE;
@@ -1995,6 +2115,17 @@ static std::string truncate_for_footer(const std::string &s, int px) {
     return s.substr(0, max_chars - 3) + "...";
 }
 
+static void maybe_reassert_panel_ir(const StateSnapshot &st, bool busy) {
+    if (busy || !(st.nv || st.side)) return;
+    static auto last = std::chrono::steady_clock::time_point{};
+    auto now = std::chrono::steady_clock::now();
+    if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(1)) return;
+    last = now;
+    if (!apply_ir_live(st.ir_raw, true)) {
+        // The backend watchdog or next slider change will retry; avoid log spam.
+    }
+}
+
 static void update_model(UiModel &m, bool &dirty, float &last_phase, bool &was_busy, int &last_status_code) {
     StateSnapshot st = read_backend_state();
     ActionSnapshot ac = read_action_state();
@@ -2005,11 +2136,14 @@ static void update_model(UiModel &m, bool &dirty, float &last_phase, bool &was_b
     // Don't stay stuck on a leftover running state after a crash.
     if (busy && ac.started_at > 0 && now - ac.started_at > 120) busy = false;
 
-    if (st.nv != m.nv || st.side != m.side || st.pos != m.pos || busy != m.busy) dirty = true;
+    if (st.nv != m.nv || st.side != m.side || st.pos != m.pos || st.ir_raw != m.ir_raw ||
+        busy != m.busy) dirty = true;
     m.nv = st.nv;
     m.side = st.side;
     m.pos = st.pos;
+    m.ir_raw = st.ir_raw;
     m.busy = busy;
+    maybe_reassert_panel_ir(st, busy);
 
     std::string text;
     StatusKind kind = STATUS_IDLE;
@@ -2164,7 +2298,11 @@ static int run_panel(bool want_show, int lock_fd) {
             case vr::VREvent_MouseMove: {
                 mouse_event_to_ui(ev, mouse_x, mouse_y);
                 if (dragging != CTL_NONE) {
-                    if (!model.busy) {
+                    if (dragging == CTL_SLIDER_IR) {
+                        if (!model.busy && (model.nv || model.side)) {
+                            apply_ir_ma(model, ir_value_from_mouse(controls.slider_ir, mouse_x), dirty);
+                        }
+                    } else if (!model.busy) {
                         int v = slider_value_from_mouse(controls, model.pos, dragging, mouse_x);
                         SidePositions old = model.pos;
                         slider_set_value(model.pos, dragging, v);
@@ -2192,7 +2330,13 @@ static int run_panel(bool want_show, int lock_fd) {
                     mouse_event_to_ui(ev, mouse_x, mouse_y);
                     ControlId h = hit_control(controls, mouse_x, mouse_y);
                     hover = h;
-                    if (is_slider_control(h)) {
+                    if (h == CTL_SLIDER_IR) {
+                        if (!model.busy && (model.nv || model.side)) {
+                            dragging = h;
+                            pressed = h;
+                            apply_ir_ma(model, ir_value_from_mouse(controls.slider_ir, mouse_x), dirty);
+                        }
+                    } else if (is_slider_control(h)) {
                         if (!model.busy) {
                             dragging = h;
                             pressed = h;
@@ -2214,7 +2358,11 @@ static int run_panel(bool want_show, int lock_fd) {
                     ControlId h = hit_control(controls, mouse_x, mouse_y);
                     hover = h;
                     if (dragging != CTL_NONE) {
-                        if (!model.busy) {
+                        if (dragging == CTL_SLIDER_IR) {
+                            if (!model.busy && (model.nv || model.side)) {
+                                apply_ir_ma(model, ir_value_from_mouse(controls.slider_ir, mouse_x), dirty);
+                            }
+                        } else if (!model.busy) {
                             int v = slider_value_from_mouse(controls, model.pos, dragging, mouse_x);
                             SidePositions old = model.pos;
                             slider_set_value(model.pos, dragging, v);
