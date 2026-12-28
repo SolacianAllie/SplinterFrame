@@ -1411,6 +1411,8 @@ enum StatusKind {
 struct UiModel {
     bool nv = false;
     bool side = false;
+    bool nv_busy = false;
+    bool side_busy = false;
     SidePositions pos;
     int ir_raw = IR_RAW_DEFAULT;
     bool busy = false;
@@ -1730,6 +1732,8 @@ static void draw_slider(Canvas &cv, TextRenderer &tr, const Rect &r, const std::
             enabled ? rgba(190, 225, 204, 1.0f) : rgba(80, 105, 91, 1.0f), 1, 2);
 }
 
+static std::string truncate_for_footer(const std::string &s, int px);
+
 static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
     Controls ctl;
     // The background is static; build it once and memcpy its pixels per redraw.
@@ -1791,31 +1795,62 @@ static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
     draw_slider(cv, tr, ctl.slider_scale, "Scale", shared_scale(m.pos), POS_SCALE_MIN, POS_SCALE_MAX, "%",
                 m.hover == CTL_SLIDER_SCALE, m.pressed == CTL_SLIDER_SCALE, pos_enabled);
 
-    // Footer status
-    Color dot;
+    // Footer: individual Night Vision / side-camera indicators + action status.
+    const std::string right_label = "STEAM FRAME";
+    float fx = 38.0f;
+    auto draw_camera_status = [&](const char *label, bool active, bool busy) {
+        Color core, halo, stroke, label_col;
+        if (busy) {
+            float pulse = 0.62f + 0.38f * (0.5f + 0.5f * std::sin(m.phase * 6.2831853f));
+            core = rgba(255, 195, 107, pulse);
+            halo = rgba(255, 195, 107, pulse * 0.20f);
+            stroke = rgba(255, 195, 107, pulse * 0.85f);
+            label_col = rgba(242, 220, 184, 1.0f);
+        } else if (active) {
+            core = rgba(69, 224, 139, 1.0f);
+            halo = rgba(69, 224, 139, 0.20f);
+            stroke = rgba(69, 224, 139, 0.65f);
+            label_col = rgba(182, 235, 205, 1.0f);
+        } else {
+            core = rgba(47, 74, 60, 1.0f);
+            halo = rgba(47, 74, 60, 0.22f);
+            stroke = rgba(47, 74, 60, 0.0f);
+            label_col = rgba(96, 128, 111, 1.0f);
+        }
+        cv.circle(fx, 610, 9.0f, halo);
+        cv.circle(fx, 610, 4.6f, core);
+        if (active || busy) cv.circle_stroke(fx, 610, 6.6f, 1.0f, stroke);
+        fx += 14.0f;
+        tr.draw(cv, fx, 610, label, 10, label_col, 1, 0);
+        fx += float(tr.width(1, 10, label)) + 18.0f;
+    };
+    draw_camera_status("NIGHT VISION", m.nv, m.nv_busy);
+    draw_camera_status("SIDE CAMERAS", m.side, m.side_busy);
+
+    cv.fill_rect(fx - 8.0f, 601, 1.0f, 18.0f, rgba(27, 53, 40, 1.0f));
+    const float status_x = fx + 2.0f;
+    const int right_w = tr.width(1, 10, right_label);
+    const int status_px = std::max(48, 768 - right_w - 22 - int(status_x));
+    std::string status_text = truncate_for_footer(m.status_text, status_px);
+
     Color text_col = rgba(168, 201, 183, 1.0f);
     switch (m.status_kind) {
     case STATUS_BUSY: {
         float pulse = 0.62f + 0.38f * (0.5f + 0.5f * std::sin(m.phase * 6.2831853f));
-        dot = rgba(255, 195, 107, pulse);
-        text_col = rgba(224, 232, 226, 1.0f);
+        text_col = rgba(224, 232, 226, pulse);
         break;
     }
     case STATUS_OK:
-        dot = rgba(69, 224, 139, 1.0f);
         text_col = rgba(178, 238, 205, 1.0f);
         break;
     case STATUS_ERROR:
-        dot = rgba(255, 156, 115, 1.0f);
         text_col = rgba(255, 195, 165, 1.0f);
         break;
     default:
-        dot = rgba(79, 126, 104, 1.0f);
         break;
     }
-    cv.circle(38, 610, 5, dot);
-    tr.draw(cv, 52, 610, m.status_text, 13, text_col, 0, 0);
-    tr.draw(cv, 768, 610, "STEAM FRAME", 10, rgba(86, 116, 102, 1.0f), 1, 2);
+    tr.draw(cv, status_x, 610, status_text, 13, text_col, 0, 0);
+    tr.draw(cv, 768, 610, right_label, 10, rgba(86, 116, 102, 1.0f), 1, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -2206,6 +2241,7 @@ static int screenshot_mode(const std::string &out, const std::string &demo, cons
     else if (hover_name == "scale") m.hover = CTL_SLIDER_SCALE;
     if (demo_busy) {
         m.busy = true;
+        m.side_busy = true;
         m.phase = 0.1f;
         m.status_kind = STATUS_BUSY;
         m.status_text = "Enabling side cameras...";
@@ -2259,11 +2295,16 @@ static void update_model(UiModel &m, bool &dirty, float &last_phase, bool &was_b
 
     // Don't stay stuck on a leftover running state after a crash.
     if (busy && ac.started_at > 0 && now - ac.started_at > 120) busy = false;
+    bool nv_busy = busy && (ac.action == "nv_on" || ac.action == "nv_off");
+    bool side_busy = busy && (ac.action == "side_on" || ac.action == "side_off");
 
-    if (st.nv != m.nv || st.side != m.side || st.pos != m.pos || st.ir_raw != m.ir_raw ||
-        busy != m.busy) dirty = true;
+    if (st.nv != m.nv || st.side != m.side || nv_busy != m.nv_busy || side_busy != m.side_busy ||
+        st.pos != m.pos || st.ir_raw != m.ir_raw || busy != m.busy)
+        dirty = true;
     m.nv = st.nv;
     m.side = st.side;
+    m.nv_busy = nv_busy;
+    m.side_busy = side_busy;
     m.pos = st.pos;
     m.ir_raw = st.ir_raw;
     m.busy = busy;
