@@ -61,7 +61,7 @@ static constexpr const char *APP_KEY = "dev.framenv.app";
 static constexpr const char *OVERLAY_KEY = "dev.framenv.panel";
 static constexpr const char *PANEL_NAME = "Splinter Frame";
 static constexpr uint32_t TEX_W = 800;
-static constexpr uint32_t TEX_H = 640;
+static constexpr uint32_t TEX_H = 684;
 
 // Scene IR flood LED (mp3317): 12-bit current code 0..4095 maps linearly to
 // 0..160 mA per side. Four of six channels (two per side) are populated.
@@ -96,6 +96,7 @@ static std::string sidecam_hook_path() { return app_lib_dir() + "/libsidecam-hoo
 static std::string sidecam_dropin_path() { return home_path(".config/systemd/user/steamvr.service.d/sidecam.conf"); }
 static std::string sidecam_positions_path() { return home_path(".config/frame-sidecam/positions"); }
 static std::string ir_brightness_path() { return home_path(".config/frame-nightvision/ir-brightness"); }
+static std::string ir_floods_path() { return home_path(".config/frame-nightvision/ir-floods"); }
 static std::string state_dir() { return home_path(".local/state/frame-nightvision"); }
 static std::string cli_path() { return home_path(".local/bin/frame-nightvision"); }
 static std::string manifest_path() { return asset_dir() + "/nightvision.vrmanifest"; }
@@ -476,29 +477,28 @@ static bool write_ir_raw(int raw) {
     return atomic_write(ir_brightness_path(), std::to_string(raw) + "\n", 0644);
 }
 
-// The mp3317 driver ignores its standard brightness attribute while the
-// emitters are enabled; its "Current Set/led_current" attribute takes
-// "<left> <right>" 12-bit codes and updates the live current immediately.
-static bool apply_ir_live(int raw, bool feature_active) {
-    if (!feature_active) return true; // preference saved for next activation
-    raw = clamp_pos(raw, IR_RAW_MIN, IR_RAW_CAP);
-    std::string state;
-    if (!read_file(std::string(IR_LED_DIR) + "/led_state", state)) return false;
-    if (trim(state) != "Enable") return true; // watchdog will apply when LED turns on
-    std::string live;
-    if (read_file(std::string(IR_LED_DIR) + "/brightness", live)) {
-        try {
-            if (std::stoi(trim(live)) == raw) return true;
-        } catch (...) {
-        }
-    }
-    const std::string path = std::string(IR_LED_DIR) + "/Current Set/led_current";
+static bool read_ir_floods_enabled() {
+    std::string text;
+    if (!read_file(ir_floods_path(), text)) return true;
+    std::string v = trim(text);
+    for (char &c : v)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (v == "0" || v == "off" || v == "false" || v == "no" || v == "disabled") return false;
+    if (v == "1" || v == "on" || v == "true" || v == "yes" || v == "enabled") return true;
+    return true;
+}
+
+static bool write_ir_floods_enabled(bool enabled) {
+    return atomic_write(ir_floods_path(), enabled ? "1\n" : "0\n", 0644);
+}
+
+static bool write_ir_attr(const char *name, const std::string &value) {
+    const std::string path = std::string(IR_LED_DIR) + "/" + name;
     int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
-        log_msg("could not open IR LED current control: %s", std::strerror(errno));
+        log_msg("could not open IR LED %s: %s", name, std::strerror(errno));
         return false;
     }
-    std::string value = std::to_string(raw) + " " + std::to_string(raw) + "\n";
     const char *p = value.data();
     size_t left = value.size();
     bool ok = true;
@@ -511,16 +511,252 @@ static bool apply_ir_live(int raw, bool feature_active) {
         p += n;
         left -= size_t(n);
     }
+    int saved = errno;
     close(fd);
-    if (!ok) {
-        log_msg("could not write IR LED current control: %s", std::strerror(errno));
-        return false;
+    if (!ok) log_msg("could not write IR LED %s: %s", name, std::strerror(saved));
+    return ok;
+}
+
+static bool apply_ir_off_live(bool feature_active) {
+    if (!feature_active) return true;
+    std::string state, brightness;
+    if (!read_file(std::string(IR_LED_DIR) + "/led_state", state)) return false;
+    if (!read_file(std::string(IR_LED_DIR) + "/brightness", brightness)) return false;
+    if (trim(state) != "Enable" && trim(brightness) == "0") return true;
+    bool was_enabled = trim(state) == "Enable";
+    if (!write_ir_attr("brightness", "0\n")) return false;
+    if (was_enabled && !write_ir_attr("led_state", "0\n")) return false;
+    if (!read_file(std::string(IR_LED_DIR) + "/led_state", state)) return false;
+    if (!read_file(std::string(IR_LED_DIR) + "/brightness", brightness)) return false;
+    return trim(state) != "Enable" && trim(brightness) == "0";
+}
+
+// The mp3317 driver ignores its standard brightness attribute while the
+// emitters are enabled; its "Current Set/led_current" attribute takes
+// "<left> <right>" 12-bit codes and updates the live current immediately.
+static bool apply_ir_live(int raw, bool feature_active, bool floods_enabled) {
+    if (!feature_active) return true; // preference saved for next activation
+    if (!floods_enabled) return apply_ir_off_live(true);
+    raw = clamp_pos(raw, IR_RAW_MIN, IR_RAW_CAP);
+    std::string state;
+    if (!read_file(std::string(IR_LED_DIR) + "/led_state", state)) return false;
+    if (trim(state) != "Enable") {
+        if (!write_ir_attr("led_state", "1\n")) return false;
+        if (!read_file(std::string(IR_LED_DIR) + "/led_state", state)) return false;
+        if (trim(state) != "Enable") return false;
     }
+    std::string live;
+    if (read_file(std::string(IR_LED_DIR) + "/brightness", live)) {
+        try {
+            if (std::stoi(trim(live)) == raw) return true;
+        } catch (...) {
+        }
+    }
+    if (!write_ir_attr("Current Set/led_current",
+                       std::to_string(raw) + " " + std::to_string(raw) + "\n"))
+        return false;
     if (!read_file(std::string(IR_LED_DIR) + "/brightness", live)) return false;
     try {
         return std::stoi(trim(live)) == raw;
     } catch (...) {
         return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manual tracking-camera exposure preference + short-lived XRService lease.
+// The panel persists the preference locally (like IR brightness/positions)
+// and refreshes the shared-memory lease while Night Vision is on. The backend
+// watchdog also refreshes the same lease, so closing the panel or the dashboard
+// does not drop manual exposure; a dead XRService hook restores auto exposure
+// when the lease expires.
+// ---------------------------------------------------------------------------
+
+static constexpr int EXPOSURE_MIN_US = static_cast<int>(NIGHTVISION_EXPOSURE_MIN_US);
+static constexpr int EXPOSURE_MAX_US = static_cast<int>(NIGHTVISION_EXPOSURE_MAX_US);
+static constexpr int EXPOSURE_DEFAULT_US = static_cast<int>(NIGHTVISION_EXPOSURE_DEFAULT_US);
+
+struct ManualExposureSetting {
+    bool enabled = false;
+    int exposure_us = EXPOSURE_DEFAULT_US;
+};
+
+struct ExposureHookControl {
+    NightvisionExposureCtl *ctl = nullptr;
+    void *map = nullptr;
+    bool map_error_logged = false;
+    bool lock_error_logged = false;
+};
+
+static std::string manual_exposure_path() { return home_path(".config/frame-nightvision/manual-exposure"); }
+static std::string manual_exposure_lock_path() { return manual_exposure_path() + ".lock"; }
+
+static int clamp_exposure_us(int us) { return clamp_pos(us, EXPOSURE_MIN_US, EXPOSURE_MAX_US); }
+
+static ManualExposureSetting read_manual_exposure_setting() {
+    ManualExposureSetting s;
+    std::string text;
+    if (!read_file(manual_exposure_path(), text)) return s;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim(line.substr(0, eq));
+        std::string raw = trim(line.substr(eq + 1));
+        if (raw.empty()) continue;
+        for (char &ch : key) {
+            if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+        }
+        if (key == "enabled") {
+            std::string val = raw;
+            for (char &ch : val) {
+                if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            }
+            s.enabled = (val == "1" || val == "true" || val == "yes" || val == "on");
+        } else if (key == "exposure_us") {
+            try {
+                long long v = std::stoll(raw);
+                s.exposure_us = clamp_exposure_us(int(std::max<long long>(0, std::min<long long>(1000000, v))));
+            } catch (...) {
+            }
+        }
+    }
+    return s;
+}
+
+static std::string manual_exposure_text(const ManualExposureSetting &s) {
+    std::ostringstream ss;
+    ss << "enabled=" << (s.enabled ? 1 : 0) << "\n";
+    ss << "exposure_us=" << clamp_exposure_us(s.exposure_us) << "\n";
+    return ss.str();
+}
+
+static bool write_manual_exposure_file(const ManualExposureSetting &s) {
+    return atomic_write(manual_exposure_path(), manual_exposure_text(s), 0644);
+}
+
+static int manual_exposure_lock_acquire() {
+    std::error_code ec;
+    std::filesystem::path p(manual_exposure_lock_path());
+    std::filesystem::create_directories(p.parent_path(), ec);
+    int fd = open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void manual_exposure_lock_release(int fd) {
+    if (fd >= 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+
+static uint32_t panel_monotonic_ms32() {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return static_cast<uint32_t>(static_cast<uint64_t>(ts.tv_sec) * 1000ull +
+                                 static_cast<uint64_t>(ts.tv_nsec) / 1000000ull);
+}
+
+static NightvisionExposureCtl *exposure_ctl_ensure(ExposureHookControl &state) {
+    if (state.ctl) return state.ctl;
+    int fd = open(NIGHTVISION_EXPOSURE_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return nullptr;
+    struct stat st {};
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return nullptr;
+    }
+    if (st.st_size < static_cast<off_t>(sizeof(NightvisionExposureCtl)) &&
+        ftruncate(fd, static_cast<off_t>(sizeof(NightvisionExposureCtl))) != 0) {
+        close(fd);
+        return nullptr;
+    }
+    void *p = mmap(nullptr, sizeof(NightvisionExposureCtl), PROT_READ | PROT_WRITE,
+                   MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return nullptr;
+    auto *c = static_cast<NightvisionExposureCtl *>(p);
+    if (c->magic != NIGHTVISION_EXPOSURE_MAGIC || c->version != NIGHTVISION_EXPOSURE_VERSION) {
+        memset(c, 0, sizeof(*c));
+        c->version = NIGHTVISION_EXPOSURE_VERSION;
+        __atomic_store_n(&c->magic, NIGHTVISION_EXPOSURE_MAGIC, __ATOMIC_RELEASE);
+    }
+    state.ctl = c;
+    state.map = p;
+    return c;
+}
+
+static void exposure_ctl_write(ExposureHookControl &state, bool active, int exposure_us) {
+    NightvisionExposureCtl *c = exposure_ctl_ensure(state);
+    if (!c) {
+        if (!state.map_error_logged) {
+            state.map_error_logged = true;
+            log_msg("manual exposure: could not open lease control: %s", std::strerror(errno));
+        }
+        return;
+    }
+    exposure_us = clamp_exposure_us(exposure_us);
+    __atomic_store_n(&c->exposure_us, static_cast<uint32_t>(exposure_us), __ATOMIC_RELAXED);
+    if (active) {
+        __atomic_store_n(&c->pid, static_cast<uint32_t>(getpid()), __ATOMIC_RELAXED);
+        __atomic_store_n(&c->enabled, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->heartbeat_ms, panel_monotonic_ms32(), __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&c->heartbeat_ms, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->enabled, 0u, __ATOMIC_RELAXED);
+    }
+}
+
+static void manual_exposure_refresh(ExposureHookControl &state, bool nv_active) {
+    int lock_fd = manual_exposure_lock_acquire();
+    if (lock_fd < 0) {
+        if (!state.lock_error_logged) {
+            state.lock_error_logged = true;
+            log_msg("manual exposure: could not lock preference: %s", std::strerror(errno));
+        }
+        return;
+    }
+    state.lock_error_logged = false;
+    ManualExposureSetting s = read_manual_exposure_setting();
+    exposure_ctl_write(state, nv_active && s.enabled, s.exposure_us);
+    manual_exposure_lock_release(lock_fd);
+}
+
+static bool manual_exposure_save(ExposureHookControl &state, bool nv_active, const ManualExposureSetting &setting) {
+    ManualExposureSetting clean = setting;
+    clean.exposure_us = clamp_exposure_us(clean.exposure_us);
+    int lock_fd = manual_exposure_lock_acquire();
+    if (lock_fd < 0) {
+        if (!state.lock_error_logged) {
+            state.lock_error_logged = true;
+            log_msg("manual exposure: could not lock preference: %s", std::strerror(errno));
+        }
+        return false;
+    }
+    state.lock_error_logged = false;
+    bool ok = write_manual_exposure_file(clean);
+    exposure_ctl_write(state, ok && nv_active && clean.enabled, clean.exposure_us);
+    manual_exposure_lock_release(lock_fd);
+    return ok;
+}
+
+static void stop_exposure_hook(ExposureHookControl &state) {
+    // Leave the shared lease alone when the panel exits: the backend watchdog
+    // may still be refreshing it for Night Vision. If nothing else refreshes
+    // it, the 3 s lease expires and the XRService hook restores auto exposure.
+    if (state.map) {
+        munmap(state.map, sizeof(NightvisionExposureCtl));
+        state.map = nullptr;
+        state.ctl = nullptr;
     }
 }
 
@@ -1235,10 +1471,13 @@ enum ControlId {
     CTL_NV,
     CTL_SIDE,
     CTL_RESET_POS,
+    CTL_MANUAL_EXP,
+    CTL_IR_FLOODS,
     CTL_SLIDER_EDGE,
     CTL_SLIDER_VERTICAL,
     CTL_SLIDER_SCALE,
     CTL_SLIDER_IR,
+    CTL_SLIDER_EXPOSURE,
 };
 
 static bool is_slider_control(ControlId id) {
@@ -1252,12 +1491,15 @@ struct Rect {
 
 struct Controls {
     Rect nv{556, 111, 188, 48};
-    Rect side{556, 247, 188, 58};
-    Rect reset_pos{630, 422, 112, 24};
-    Rect slider_ir{58, 166, 684, 30};
-    Rect slider_edge{58, 460, 684, 30};
-    Rect slider_vertical{58, 494, 684, 30};
-    Rect slider_scale{58, 528, 684, 30};
+    Rect ir_floods{58, 168, 104, 26};
+    Rect slider_ir{178, 166, 564, 30};
+    Rect manual_exp{58, 203, 104, 26};
+    Rect slider_exposure{178, 201, 564, 30};
+    Rect side{556, 291, 188, 58};
+    Rect reset_pos{630, 466, 112, 24};
+    Rect slider_edge{58, 504, 684, 30};
+    Rect slider_vertical{58, 538, 684, 30};
+    Rect slider_scale{58, 572, 684, 30};
 };
 
 static int preview_edge_phys_max(const SidePositions &p) {
@@ -1408,10 +1650,29 @@ static int ir_value_from_mouse(const Rect &r, float mx) {
     return int(std::lround(IR_MA_MIN + t * float(IR_MA_MAX - IR_MA_MIN)));
 }
 
+static int exposure_value_from_mouse(const Rect &r, float mx) {
+    float x0 = 0, x1 = 0;
+    slider_track_bounds(r, x0, x1);
+    float t = (mx - x0) / std::max(1.0f, x1 - x0);
+    t = std::max(0.0f, std::min(1.0f, t));
+    int us = int(std::lround(EXPOSURE_MIN_US + t * double(EXPOSURE_MAX_US - EXPOSURE_MIN_US)));
+    us = ((us + 5) / 10) * 10;
+    return clamp_exposure_us(us);
+}
+
+static std::string format_exposure_ms(int us) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f ms", double(clamp_exposure_us(us)) / 1000.0);
+    return buf;
+}
+
 static ControlId hit_control(const Controls &c, float x, float y) {
     if (c.nv.contains(x, y)) return CTL_NV;
     if (c.side.contains(x, y)) return CTL_SIDE;
+    if (c.ir_floods.contains(x, y)) return CTL_IR_FLOODS;
     if (c.slider_ir.contains(x, y)) return CTL_SLIDER_IR;
+    if (c.manual_exp.contains(x, y)) return CTL_MANUAL_EXP;
+    if (c.slider_exposure.contains(x, y)) return CTL_SLIDER_EXPOSURE;
     if (c.reset_pos.contains(x, y)) return CTL_RESET_POS;
     if (c.slider_edge.contains(x, y)) return CTL_SLIDER_EDGE;
     if (c.slider_vertical.contains(x, y)) return CTL_SLIDER_VERTICAL;
@@ -1440,6 +1701,9 @@ struct UiModel {
     bool side_busy = false;
     SidePositions pos;
     int ir_raw = IR_RAW_DEFAULT;
+    bool ir_floods = true;
+    bool manual_exposure = false;
+    int exposure_us = EXPOSURE_DEFAULT_US;
     bool busy = false;
     float phase = 0.0f;
     ControlId hover = CTL_NONE;
@@ -1457,9 +1721,46 @@ static void apply_ir_ma(UiModel &m, int ma, bool &dirty) {
     }
     m.ir_raw = raw;
     dirty = true;
-    if (!apply_ir_live(raw, m.nv)) {
+    if (!apply_ir_live(raw, m.nv, m.ir_floods)) {
         log_msg("IR brightness saved, live apply deferred/failed (raw=%d)", raw);
     }
+}
+
+static void apply_ir_floods_enabled(UiModel &m, bool enabled, bool &dirty) {
+    if (m.ir_floods == enabled) return;
+    if (!write_ir_floods_enabled(enabled)) {
+        log_msg("could not save IR floods switch preference");
+        return;
+    }
+    m.ir_floods = enabled;
+    dirty = true;
+    if (!apply_ir_live(m.ir_raw, m.nv, m.ir_floods)) {
+        log_msg("IR floods switch %s saved, live apply deferred/failed",
+                enabled ? "ON" : "OFF");
+    }
+}
+
+static void apply_manual_exposure_value(UiModel &m, ExposureHookControl &ctl, int us, bool &dirty) {
+    us = clamp_exposure_us(us);
+    if (us == m.exposure_us) return;
+    ManualExposureSetting setting{m.manual_exposure, us};
+    if (!manual_exposure_save(ctl, m.nv, setting)) {
+        log_msg("could not save manual exposure preference");
+        return;
+    }
+    m.exposure_us = us;
+    dirty = true;
+}
+
+static void apply_manual_exposure_enabled(UiModel &m, ExposureHookControl &ctl, bool enabled, bool &dirty) {
+    if (m.manual_exposure == enabled) return;
+    ManualExposureSetting setting{enabled, m.exposure_us};
+    if (!manual_exposure_save(ctl, m.nv, setting)) {
+        log_msg("could not save manual exposure preference");
+        return;
+    }
+    m.manual_exposure = enabled;
+    dirty = true;
 }
 
 static std::string upper_ascii(std::string s) {
@@ -1619,9 +1920,9 @@ static void draw_background(Canvas &cv) {
     cv.vertical_gradient(rgba(8, 24, 16, 1.0f), rgba(2, 7, 5, 1.0f));
 
     // Deep green pool behind the watermark plus cool corner shadows.
-    soft_glow_ellipse(cv, 400.0f, 322.0f, 370.0f, 310.0f, rgba(19, 176, 82), 0.14f);
+    soft_glow_ellipse(cv, 400.0f, 344.0f, 370.0f, 330.0f, rgba(19, 176, 82), 0.14f);
     soft_glow_ellipse(cv, 60.0f, 40.0f, 260.0f, 200.0f, rgba(22, 120, 66), 0.07f);
-    soft_glow_ellipse(cv, 760.0f, 610.0f, 300.0f, 220.0f, rgba(15, 104, 60), 0.07f);
+    soft_glow_ellipse(cv, 760.0f, 654.0f, 300.0f, 230.0f, rgba(15, 104, 60), 0.07f);
 
     // Fine tactical grid with brighter major lines, like a Splinter Cell HUD.
     const int grid = 40;
@@ -1637,8 +1938,8 @@ static void draw_background(Canvas &cv) {
     }
 
     // Reticle rings echo the circular IR/camera emitters on the headset.
-    cv.circle_stroke(400.0f, 330.0f, 302.0f, 1.3f, rgba(62, 190, 122, 0.10f));
-    cv.circle_stroke(400.0f, 330.0f, 286.0f, 1.0f, rgba(62, 190, 122, 0.055f));
+    cv.circle_stroke(400.0f, 352.0f, 302.0f, 1.3f, rgba(62, 190, 122, 0.10f));
+    cv.circle_stroke(400.0f, 352.0f, 286.0f, 1.0f, rgba(62, 190, 122, 0.055f));
 
     // Oversized, faded copy of the actual app icon behind the controls.
     static const Canvas watermark = [] {
@@ -1647,7 +1948,7 @@ static void draw_background(Canvas &cv) {
         return icon;
     }();
     const int icon_x = (int(cv.w) - watermark.w) / 2;
-    const int icon_y = 84;
+    const int icon_y = 104;
     cv.composite(watermark, icon_x, icon_y, 0.44f);
 
     // Vignette pulls focus toward the center and keeps the edges stealthy.
@@ -1730,8 +2031,32 @@ static void draw_small_button(Canvas &cv, TextRenderer &tr, const Rect &r, const
     tr.draw(cv, x + w * 0.5f, y + h * 0.5f, label, 12, text, 1, 1);
 }
 
-static void draw_slider(Canvas &cv, TextRenderer &tr, const Rect &r, const std::string &label, int value, int lo,
-                        int hi, const std::string &unit, bool hovered, bool active, bool enabled) {
+static void draw_toggle_button(Canvas &cv, TextRenderer &tr, const Rect &r, const std::string &label, bool on,
+                               bool hovered, bool pressed, bool enabled) {
+    float x = r.x, y = r.y, w = r.w, h = r.h;
+    float radius = h * 0.5f;
+    if (!enabled) {
+        cv.round_rect(x, y, w, h, radius, rgba(15, 29, 21, 1.0f));
+        cv.round_rect_stroke(x, y, w, h, radius, 1.2f, rgba(27, 46, 36, 1.0f));
+        tr.draw(cv, x + w * 0.5f, y + h * 0.5f, label, 11, rgba(80, 106, 92, 1.0f), 1, 1);
+        return;
+    }
+    if (on) {
+        Color fill = pressed ? rgba(34, 166, 96, 1.0f) : (hovered ? rgba(70, 224, 144, 1.0f) : rgba(46, 201, 120, 1.0f));
+        cv.round_rect(x, y, w, h, radius, fill);
+        tr.draw(cv, x + w * 0.5f, y + h * 0.5f, label, 11, rgba(4, 23, 12, 1.0f), 1, 1);
+    } else {
+        Color fill = pressed ? rgba(20, 52, 35, 1.0f) : (hovered ? rgba(25, 61, 42, 1.0f) : rgba(18, 38, 27, 1.0f));
+        Color border = hovered ? rgba(76, 157, 113, 1.0f) : rgba(44, 83, 64, 1.0f);
+        cv.round_rect(x, y, w, h, radius, fill);
+        cv.round_rect_stroke(x, y, w, h, radius, 1.2f, border);
+        tr.draw(cv, x + w * 0.5f, y + h * 0.5f, label, 11, rgba(196, 224, 208, 1.0f), 1, 1);
+    }
+}
+
+static void draw_slider_with_text(Canvas &cv, TextRenderer &tr, const Rect &r, const std::string &label, int value,
+                                  int lo, int hi, const std::string &value_text, bool hovered, bool active,
+                                  bool enabled) {
     float mid_y = r.y + r.h * 0.5f;
     tr.draw(cv, r.x, mid_y, label, 13, enabled ? rgba(162, 196, 176, 1.0f) : rgba(82, 108, 94, 1.0f), 1, 0);
     float x0 = 0, x1 = 0;
@@ -1753,8 +2078,13 @@ static void draw_slider(Canvas &cv, TextRenderer &tr, const Rect &r, const std::
     cv.circle(knob_x, mid_y, 7.2f, enabled ? (active ? rgba(112, 247, 169, 1.0f) : rgba(70, 229, 144, 1.0f))
                                            : rgba(64, 108, 86, 1.0f));
     cv.circle_stroke(knob_x, mid_y, 7.2f, 1.2f, enabled ? rgba(9, 28, 18, 1.0f) : rgba(26, 47, 36, 1.0f));
-    tr.draw(cv, r.x + r.w, mid_y, std::to_string(value) + unit, 12,
+    tr.draw(cv, r.x + r.w, mid_y, value_text, 12,
             enabled ? rgba(190, 225, 204, 1.0f) : rgba(80, 105, 91, 1.0f), 1, 2);
+}
+
+static void draw_slider(Canvas &cv, TextRenderer &tr, const Rect &r, const std::string &label, int value, int lo,
+                        int hi, const std::string &unit, bool hovered, bool active, bool enabled) {
+    draw_slider_with_text(cv, tr, r, label, value, lo, hi, std::to_string(value) + unit, hovered, active, enabled);
 }
 
 static std::string truncate_for_footer(const std::string &s, int px);
@@ -1775,38 +2105,46 @@ static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
     tr.draw(cv, 34, 62, "Splinter Frame", 37, rgba(240, 255, 245, 1.0f), 1, 0);
     cv.fill_rect(32, 84, 736, 1.4f, rgba(27, 53, 40, 1.0f));
 
-    // Card 1: Room View Night Vision + IR flood brightness
-    draw_card(cv, 32, 98, 736, 112, m.nv);
+    // Card 1: Room View Night Vision + IR flood brightness + manual exposure
+    draw_card(cv, 32, 98, 736, 156, m.nv);
     tr.draw(cv, 58, 124, "Room View Night Vision", 23, rgba(242, 255, 246, 1.0f), 1, 0);
     int nv_title_w = tr.width(1, 23, "Room View Night Vision");
     draw_badge(cv, tr, 58 + float(nv_title_w) + 14, 124, m.nv);
     tr.draw(cv, 58, 149, "Full-screen IR room view, hidden boundary and IR emitter", 14, rgba(143, 175, 159, 1.0f), 0, 0);
     draw_action_button(cv, tr, ctl.nv, m.nv ? "Turn off" : "Turn on", m.nv, m.hover == CTL_NV, m.pressed == CTL_NV,
                        !m.busy);
-    bool ir_enabled = m.nv && !m.busy;
+    bool nv_controls_enabled = m.nv && !m.busy;
+    draw_toggle_button(cv, tr, ctl.ir_floods, m.ir_floods ? "FLOODS ON" : "FLOODS OFF", m.ir_floods,
+                       m.hover == CTL_IR_FLOODS, m.pressed == CTL_IR_FLOODS, nv_controls_enabled);
     draw_slider(cv, tr, ctl.slider_ir, "IR brightness", ir_raw_to_ma(m.ir_raw), IR_MA_MIN, IR_MA_MAX, " mA",
-                m.hover == CTL_SLIDER_IR, m.pressed == CTL_SLIDER_IR, ir_enabled);
+                m.hover == CTL_SLIDER_IR, m.pressed == CTL_SLIDER_IR, nv_controls_enabled);
+    draw_toggle_button(cv, tr, ctl.manual_exp, m.manual_exposure ? "MANUAL" : "AUTO", m.manual_exposure,
+                       m.hover == CTL_MANUAL_EXP, m.pressed == CTL_MANUAL_EXP, nv_controls_enabled);
+    bool exposure_enabled = nv_controls_enabled && m.manual_exposure;
+    draw_slider_with_text(cv, tr, ctl.slider_exposure, "Exposure", m.exposure_us / 10,
+                          EXPOSURE_MIN_US / 10, EXPOSURE_MAX_US / 10, format_exposure_ms(m.exposure_us),
+                          m.hover == CTL_SLIDER_EXPOSURE, m.pressed == CTL_SLIDER_EXPOSURE, exposure_enabled);
 
     // Card 2: Side cameras
-    draw_card(cv, 32, 220, 736, 112, m.side);
-    tr.draw(cv, 58, 249, "Side Cameras", 23, rgba(242, 255, 246, 1.0f), 1, 0);
+    draw_card(cv, 32, 264, 736, 112, m.side);
+    tr.draw(cv, 58, 293, "Side Cameras", 23, rgba(242, 255, 246, 1.0f), 1, 0);
     int side_title_w = tr.width(1, 23, "Side Cameras");
-    draw_badge(cv, tr, 58 + float(side_title_w) + 14, 249, m.side);
-    tr.draw(cv, 58, 283, "Wide upper-left and upper-right tracking-camera view", 14, rgba(143, 175, 159, 1.0f), 0, 0);
+    draw_badge(cv, tr, 58 + float(side_title_w) + 14, 293, m.side);
+    tr.draw(cv, 58, 327, "Wide upper-left and upper-right tracking-camera view", 14, rgba(143, 175, 159, 1.0f), 0, 0);
     draw_action_button(cv, tr, ctl.side, m.side ? "Turn off" : "Turn on", m.side, m.hover == CTL_SIDE,
                        m.pressed == CTL_SIDE, !m.busy);
 
     // Card 3: Curved side-camera mirrors + preview positions
-    draw_card(cv, 32, 342, 736, 232, false);
-    tr.draw(cv, 58, 370, "Side-camera mirrors", 20, rgba(242, 255, 246, 1.0f), 1, 0);
+    draw_card(cv, 32, 386, 736, 232, false);
+    tr.draw(cv, 58, 414, "Side-camera mirrors", 20, rgba(242, 255, 246, 1.0f), 1, 0);
     std::string mirror_label = m.side ? "NOW: MIRRORS" : "SIDE CAMERAS OFF";
     Color mirror_color = m.side ? rgba(114, 217, 157, 1.0f) : rgba(95, 122, 109, 1.0f);
-    tr.draw(cv, 744, 370, mirror_label, 11, mirror_color, 1, 2);
-    tr.draw(cv, 58, 400, "Mirrors angle to face the headset centre near screen edges", 13,
+    tr.draw(cv, 744, 414, mirror_label, 11, mirror_color, 1, 2);
+    tr.draw(cv, 58, 444, "Mirrors angle to face the headset centre near screen edges", 13,
             rgba(125, 161, 142, 1.0f), 0, 0);
 
-    cv.fill_rect(58, 420, 684, 1.2f, rgba(27, 53, 40, 1.0f));
-    tr.draw(cv, 58, 434, "Mirror size & position", 14, rgba(184, 217, 198, 1.0f), 1, 0);
+    cv.fill_rect(58, 464, 684, 1.2f, rgba(27, 53, 40, 1.0f));
+    tr.draw(cv, 58, 478, "Mirror size & position", 14, rgba(184, 217, 198, 1.0f), 1, 0);
     draw_small_button(cv, tr, ctl.reset_pos, "Reset", m.hover == CTL_RESET_POS, m.pressed == CTL_RESET_POS,
                       !m.busy);
 
@@ -1842,17 +2180,17 @@ static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
             stroke = rgba(47, 74, 60, 0.0f);
             label_col = rgba(96, 128, 111, 1.0f);
         }
-        cv.circle(fx, 610, 9.0f, halo);
-        cv.circle(fx, 610, 4.6f, core);
-        if (active || busy) cv.circle_stroke(fx, 610, 6.6f, 1.0f, stroke);
+        cv.circle(fx, 654, 9.0f, halo);
+        cv.circle(fx, 654, 4.6f, core);
+        if (active || busy) cv.circle_stroke(fx, 654, 6.6f, 1.0f, stroke);
         fx += 14.0f;
-        tr.draw(cv, fx, 610, label, 10, label_col, 1, 0);
+        tr.draw(cv, fx, 654, label, 10, label_col, 1, 0);
         fx += float(tr.width(1, 10, label)) + 18.0f;
     };
     draw_camera_status("NIGHT VISION", m.nv, m.nv_busy);
     draw_camera_status("SIDE CAMERAS", m.side, m.side_busy);
 
-    cv.fill_rect(fx - 8.0f, 601, 1.0f, 18.0f, rgba(27, 53, 40, 1.0f));
+    cv.fill_rect(fx - 8.0f, 645, 1.0f, 18.0f, rgba(27, 53, 40, 1.0f));
     const float status_x = fx + 2.0f;
     const int right_w = tr.width(1, 10, right_label);
     const int status_px = std::max(48, 768 - right_w - 22 - int(status_x));
@@ -1874,8 +2212,8 @@ static void render_ui(Canvas &cv, TextRenderer &tr, const UiModel &m) {
     default:
         break;
     }
-    tr.draw(cv, status_x, 610, status_text, 13, text_col, 0, 0);
-    tr.draw(cv, 768, 610, right_label, 10, rgba(86, 116, 102, 1.0f), 1, 2);
+    tr.draw(cv, status_x, 654, status_text, 13, text_col, 0, 0);
+    tr.draw(cv, 768, 654, right_label, 10, rgba(86, 116, 102, 1.0f), 1, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -2059,6 +2397,9 @@ struct StateSnapshot {
     bool side = false;
     SidePositions pos;
     int ir_raw = IR_RAW_DEFAULT;
+    bool ir_floods = true;
+    bool manual_exposure = false;
+    int exposure_us = EXPOSURE_DEFAULT_US;
 };
 
 static StateSnapshot read_backend_state() {
@@ -2070,6 +2411,10 @@ static StateSnapshot read_backend_state() {
     }
     s.pos = read_side_positions();
     s.ir_raw = read_ir_raw();
+    s.ir_floods = read_ir_floods_enabled();
+    ManualExposureSetting exp = read_manual_exposure_setting();
+    s.manual_exposure = exp.enabled;
+    s.exposure_us = exp.exposure_us;
     return s;
 }
 
@@ -2251,14 +2596,24 @@ static int screenshot_mode(const std::string &out, const std::string &demo, cons
         } else if (demo == "both") {
             snap.nv = true;
             snap.side = true;
+        } else if (demo == "manual") {
+            snap.nv = true;
+            snap.side = false;
+            snap.manual_exposure = true;
         }
     }
     m.nv = snap.nv;
     m.side = snap.side;
     m.pos = snap.pos;
     m.ir_raw = snap.ir_raw;
+    m.ir_floods = snap.ir_floods;
+    m.manual_exposure = snap.manual_exposure;
+    m.exposure_us = snap.exposure_us;
     if (hover_name == "nv") m.hover = CTL_NV;
+    else if (hover_name == "floods") m.hover = CTL_IR_FLOODS;
     else if (hover_name == "ir") m.hover = CTL_SLIDER_IR;
+    else if (hover_name == "manual") m.hover = CTL_MANUAL_EXP;
+    else if (hover_name == "exposure") m.hover = CTL_SLIDER_EXPOSURE;
     else if (hover_name == "side") m.hover = CTL_SIDE;
     else if (hover_name == "reset") m.hover = CTL_RESET_POS;
     else if (hover_name == "edge" || hover_name == "lx") m.hover = CTL_SLIDER_EDGE;
@@ -2426,7 +2781,7 @@ static void maybe_reassert_panel_ir(const StateSnapshot &st, bool busy) {
     auto now = std::chrono::steady_clock::now();
     if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(1)) return;
     last = now;
-    if (!apply_ir_live(st.ir_raw, true)) {
+    if (!apply_ir_live(st.ir_raw, true, st.ir_floods)) {
         // The backend watchdog or next slider change will retry; avoid log spam.
     }
     std::string fault;
@@ -2458,7 +2813,9 @@ static void update_model(UiModel &m, bool &dirty, float &last_phase, bool &was_b
     bool side_busy = busy && (ac.action == "side_on" || ac.action == "side_off");
 
     if (st.nv != m.nv || st.side != m.side || nv_busy != m.nv_busy || side_busy != m.side_busy ||
-        st.pos != m.pos || st.ir_raw != m.ir_raw || busy != m.busy)
+        st.pos != m.pos || st.ir_raw != m.ir_raw || st.ir_floods != m.ir_floods ||
+        st.manual_exposure != m.manual_exposure ||
+        st.exposure_us != m.exposure_us || busy != m.busy)
         dirty = true;
     m.nv = st.nv;
     m.side = st.side;
@@ -2466,6 +2823,9 @@ static void update_model(UiModel &m, bool &dirty, float &last_phase, bool &was_b
     m.side_busy = side_busy;
     m.pos = st.pos;
     m.ir_raw = st.ir_raw;
+    m.ir_floods = st.ir_floods;
+    m.manual_exposure = st.manual_exposure;
+    m.exposure_us = st.exposure_us;
     m.busy = busy;
     maybe_reassert_panel_ir(st, busy);
 
@@ -2573,6 +2933,7 @@ static int run_panel(bool want_show, int lock_fd) {
     int last_status_code = -1;
     const Controls controls;
     FallbackHookControl fallback_lock;
+    ExposureHookControl exposure_lock;
 
     auto redraw = [&]() {
         model.hover = hover;
@@ -2585,6 +2946,7 @@ static int run_panel(bool want_show, int lock_fd) {
     };
 
     update_model(model, dirty, last_phase, was_busy, last_status_code);
+    manual_exposure_refresh(exposure_lock, model.nv && !model.nv_busy);
     redraw();
     if (want_show) {
         vr::VROverlay()->ShowDashboard(OVERLAY_KEY);
@@ -2593,6 +2955,7 @@ static int run_panel(bool want_show, int lock_fd) {
 
     auto last_poll = std::chrono::steady_clock::now();
     auto last_ensure = std::chrono::steady_clock::now();
+    auto last_exposure_refresh = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     ControlId dragging = CTL_NONE;
     while (!g_stop) {
         vr::VREvent_t ev{};
@@ -2626,6 +2989,12 @@ static int run_panel(bool want_show, int lock_fd) {
                     if (dragging == CTL_SLIDER_IR) {
                         if (!model.busy && (model.nv || model.side)) {
                             apply_ir_ma(model, ir_value_from_mouse(controls.slider_ir, mouse_x), dirty);
+                        }
+                    } else if (dragging == CTL_SLIDER_EXPOSURE) {
+                        if (!model.busy && model.nv && model.manual_exposure) {
+                            apply_manual_exposure_value(
+                                model, exposure_lock,
+                                exposure_value_from_mouse(controls.slider_exposure, mouse_x), dirty);
                         }
                     } else if (!model.busy) {
                         int v = slider_value_from_mouse(controls, model.pos, dragging, mouse_x);
@@ -2661,6 +3030,14 @@ static int run_panel(bool want_show, int lock_fd) {
                             pressed = h;
                             apply_ir_ma(model, ir_value_from_mouse(controls.slider_ir, mouse_x), dirty);
                         }
+                    } else if (h == CTL_SLIDER_EXPOSURE) {
+                        if (!model.busy && model.nv && model.manual_exposure) {
+                            dragging = h;
+                            pressed = h;
+                            apply_manual_exposure_value(
+                                model, exposure_lock,
+                                exposure_value_from_mouse(controls.slider_exposure, mouse_x), dirty);
+                        }
                     } else if (is_slider_control(h)) {
                         if (!model.busy) {
                             dragging = h;
@@ -2687,6 +3064,12 @@ static int run_panel(bool want_show, int lock_fd) {
                             if (!model.busy && (model.nv || model.side)) {
                                 apply_ir_ma(model, ir_value_from_mouse(controls.slider_ir, mouse_x), dirty);
                             }
+                        } else if (dragging == CTL_SLIDER_EXPOSURE) {
+                            if (!model.busy && model.nv && model.manual_exposure) {
+                                apply_manual_exposure_value(
+                                    model, exposure_lock,
+                                    exposure_value_from_mouse(controls.slider_exposure, mouse_x), dirty);
+                            }
                         } else if (!model.busy) {
                             int v = slider_value_from_mouse(controls, model.pos, dragging, mouse_x);
                             SidePositions old = model.pos;
@@ -2704,7 +3087,11 @@ static int run_panel(bool want_show, int lock_fd) {
                     if (clicked == CTL_RESET_POS && !model.busy) {
                         model.pos = SidePositions{};
                         write_side_positions(model.pos);
-                    } else if (clicked != CTL_NONE && !model.busy) {
+                    } else if (clicked == CTL_IR_FLOODS && !model.busy && model.nv) {
+                        apply_ir_floods_enabled(model, !model.ir_floods, dirty);
+                    } else if (clicked == CTL_MANUAL_EXP && !model.busy && model.nv) {
+                        apply_manual_exposure_enabled(model, exposure_lock, !model.manual_exposure, dirty);
+                    } else if ((clicked == CTL_NV || clicked == CTL_SIDE) && !model.busy) {
                         std::string action;
                         if (clicked == CTL_NV) action = model.nv ? "nv_off" : "nv_on";
                         else if (clicked == CTL_SIDE) action = model.side ? "side_off" : "side_on";
@@ -2739,6 +3126,10 @@ static int run_panel(bool want_show, int lock_fd) {
             last_poll = now_tp;
             update_model(model, dirty, last_phase, was_busy, last_status_code);
         }
+        if (now_tp - last_exposure_refresh > std::chrono::milliseconds(100)) {
+            last_exposure_refresh = now_tp;
+            manual_exposure_refresh(exposure_lock, model.nv && !model.nv_busy);
+        }
         if (now_tp - last_ensure > std::chrono::seconds(15)) {
             last_ensure = now_tp;
             ensure_sidecam_preload(true);
@@ -2749,6 +3140,7 @@ static int run_panel(bool want_show, int lock_fd) {
     }
 
     stop_fallback_dashboard_hook(fallback_lock);
+    stop_exposure_hook(exposure_lock);
     log_msg("shutting down");
     if (listen_fd >= 0) {
         close(listen_fd);

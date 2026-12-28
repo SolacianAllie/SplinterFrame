@@ -285,6 +285,431 @@ static void comp_start_monitor(void) {
     comp_log("monitor ready base=%lx\n", (unsigned long)g_comp_base);
 }
 
+/* ------------------------------------------------------------------------- */
+/* XRService manual camera exposure
+ *
+ * While Night Vision is on and the panel/backend holds a fresh manual-exposure
+ * lease, patch two read-only vtable entries of DeckardCaptureSource:
+ *   +0x138 setVisibleCameraExposureTimeInMsAndGain (0xed0b20)
+ *   +0x148 setVisibleCameraGamma (0xed0d50)
+ * The wrappers force cameraSet=0 (both camera sets, i.e. all tracking cameras),
+ * apply one exposure value, and hold the gain/gamma/LCG that were active when
+ * manual mode was enabled. When the lease is cleared, expires, or Night Vision
+ * turns off, the original vtable entries are restored byte-for-byte and the
+ * wrappers forward automatic values unchanged. Only these two 8-byte function
+ * pointers are ever modified; the code signature and all relevant vtable slots
+ * are verified against the known XRService build before the first patch.
+ */
+#define XR_SLOT_LCG_GET    0x2f59f10u
+#define XR_SLOT_EXP_GET    0x2f59fa8u
+#define XR_SLOT_EXP_SET    0x2f59fb0u
+#define XR_SLOT_GAMMA_GET  0x2f59fb8u
+#define XR_SLOT_GAMMA_SET  0x2f59fc0u
+#define XR_FN_LCG_GET      0xed0370u
+#define XR_FN_EXP_GET      0xed0ce0u
+#define XR_FN_EXP_SET      0xed0b20u
+#define XR_FN_GAMMA_GET    0xed0d70u
+#define XR_FN_GAMMA_SET    0xed0d50u
+
+typedef void (*xr_set_exp_fn)(void *, int, int, float, float);
+typedef void (*xr_get_exp_fn)(void *, float *, float *, unsigned char *, int);
+typedef void (*xr_set_gamma_fn)(void *, float);
+typedef void (*xr_get_gamma_fn)(void *, float *);
+typedef int (*xr_get_lcg_fn)(void *);
+
+static uintptr_t g_xr_base = 0;
+static int g_xr_main_found = 0;
+static int g_xr_exposure_ready = 0;
+static NightvisionExposureCtl *g_exposure_ctl = NULL;
+static uint64_t g_xr_orig_exp_slot = 0;
+static uint64_t g_xr_orig_gamma_slot = 0;
+static int g_xr_slot_orig_prot = -1;
+static xr_set_exp_fn g_xr_orig_set_exposure = NULL;
+static xr_set_gamma_fn g_xr_orig_set_gamma = NULL;
+static xr_get_exp_fn g_xr_get_exposure = NULL;
+static xr_get_gamma_fn g_xr_get_gamma = NULL;
+static xr_get_lcg_fn g_xr_get_lcg = NULL;
+static pthread_mutex_t g_xr_latch_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_xr_manual_active = 0;
+static uint32_t g_xr_manual_generation = 0;
+static int g_xr_latched = 0;
+static uint32_t g_xr_latched_generation = 0;
+static int g_xr_latched_lcg = 0;
+static float g_xr_latched_gain = 4.0f;
+static float g_xr_latched_gamma = 1.5f;
+
+static int xr_find_main_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    (void)data;
+    if (!info->dlpi_name || info->dlpi_name[0] == '\0') {
+        g_xr_base = (uintptr_t)info->dlpi_addr;
+        g_xr_main_found = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static NightvisionExposureCtl *xr_try_map_exposure_ctl(void) {
+    if (g_exposure_ctl) return g_exposure_ctl;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, NIGHTVISION_EXPOSURE_PATH,
+                          O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (syscall(SYS_fstat, fd, &st) != 0) {
+        syscall(SYS_close, fd);
+        return NULL;
+    }
+    if (st.st_size < (off_t)sizeof(NightvisionExposureCtl)) {
+        if (syscall(SYS_ftruncate, fd, (off_t)sizeof(NightvisionExposureCtl)) != 0) {
+            syscall(SYS_close, fd);
+            return NULL;
+        }
+    }
+    void *p = (void *)syscall(SYS_mmap, NULL, sizeof(NightvisionExposureCtl),
+                              PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0);
+    syscall(SYS_close, fd);
+    if (p == MAP_FAILED) return NULL;
+    NightvisionExposureCtl *c = (NightvisionExposureCtl *)p;
+    if (c->magic != NIGHTVISION_EXPOSURE_MAGIC ||
+        c->version != NIGHTVISION_EXPOSURE_VERSION) {
+        memset(c, 0, sizeof(*c));
+        c->version = NIGHTVISION_EXPOSURE_VERSION;
+        __atomic_store_n(&c->magic, NIGHTVISION_EXPOSURE_MAGIC, __ATOMIC_RELEASE);
+    }
+    g_exposure_ctl = c;
+    return c;
+}
+
+static int xr_ctl_lease_fresh(NightvisionExposureCtl *c) {
+    if (!c) return 0;
+    if (__atomic_load_n(&c->magic, __ATOMIC_ACQUIRE) != NIGHTVISION_EXPOSURE_MAGIC ||
+        __atomic_load_n(&c->version, __ATOMIC_ACQUIRE) != NIGHTVISION_EXPOSURE_VERSION) {
+        return 0;
+    }
+    if (__atomic_load_n(&c->enabled, __ATOMIC_ACQUIRE) == 0) return 0;
+    uint32_t hb = __atomic_load_n(&c->heartbeat_ms, __ATOMIC_ACQUIRE);
+    if (hb == 0) return 0;
+    uint32_t age = now_monotonic_ms32() - hb;
+    return age <= NIGHTVISION_EXPOSURE_LEASE_MS ? 1 : 0;
+}
+
+static int xr_manual_is_active(void) {
+    return __atomic_load_n(&g_xr_manual_active, __ATOMIC_ACQUIRE);
+}
+
+static void xr_manual_set_active(int active) {
+    __atomic_store_n(&g_xr_manual_active, active ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static int xr_manual_override_live(void) {
+    if (!xr_manual_is_active()) return 0;
+    return xr_ctl_lease_fresh(g_exposure_ctl);
+}
+
+static int xr_finite_f32(float v) {
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    return (b & 0x7f800000u) != 0x7f800000u;
+}
+
+static float xr_manual_exposure_ms(void) {
+    NightvisionExposureCtl *c = g_exposure_ctl;
+    uint32_t us = c ? __atomic_load_n(&c->exposure_us, __ATOMIC_ACQUIRE)
+                    : NIGHTVISION_EXPOSURE_DEFAULT_US;
+    if (us < NIGHTVISION_EXPOSURE_MIN_US) us = NIGHTVISION_EXPOSURE_MIN_US;
+    if (us > NIGHTVISION_EXPOSURE_MAX_US) us = NIGHTVISION_EXPOSURE_MAX_US;
+    return (float)us / 1000.0f;
+}
+
+static void xr_latch_locked(void *self, float fallback_gain, float fallback_gamma) {
+    if (g_xr_latched && g_xr_latched_generation == g_xr_manual_generation) return;
+    float exp = 0.0f, gain = 0.0f, gamma = 0.0f;
+    unsigned char dummy = 0;
+    if (g_xr_get_exposure) g_xr_get_exposure(self, &exp, &gain, &dummy, 0);
+    if (g_xr_get_gamma) g_xr_get_gamma(self, &gamma);
+    int lcg = g_xr_get_lcg ? (g_xr_get_lcg(self) & 1) : 0;
+    if (!xr_finite_f32(gain) || gain <= 0.0f) {
+        gain = (xr_finite_f32(fallback_gain) && fallback_gain > 0.0f) ? fallback_gain : 4.0f;
+    }
+    if (!xr_finite_f32(gamma) || gamma <= 0.0f) {
+        gamma = (xr_finite_f32(fallback_gamma) && fallback_gamma > 0.0f) ? fallback_gamma : 1.5f;
+    }
+    g_xr_latched_gain = gain;
+    g_xr_latched_gamma = gamma;
+    g_xr_latched_lcg = lcg;
+    g_xr_latched_generation = g_xr_manual_generation;
+    g_xr_latched = 1;
+}
+
+__attribute__((noinline)) static void xr_exposure_setter_override(
+    void *self, int lcg, int camera_set, float exposure_ms, float gain) {
+    if (!g_xr_orig_set_exposure) return;
+    if (xr_manual_override_live()) {
+        float manual_exp = xr_manual_exposure_ms();
+        pthread_mutex_lock(&g_xr_latch_mu);
+        if (xr_manual_is_active() && xr_ctl_lease_fresh(g_exposure_ctl)) {
+            xr_latch_locked(self, gain, 0.0f);
+            int manual_lcg = g_xr_latched_lcg;
+            float manual_gain = g_xr_latched_gain;
+            pthread_mutex_unlock(&g_xr_latch_mu);
+            g_xr_orig_set_exposure(self, manual_lcg, 0, manual_exp, manual_gain);
+            return;
+        }
+        pthread_mutex_unlock(&g_xr_latch_mu);
+    }
+    g_xr_orig_set_exposure(self, lcg, camera_set, exposure_ms, gain);
+}
+
+__attribute__((noinline)) static void xr_gamma_setter_override(void *self, float gamma) {
+    if (!g_xr_orig_set_gamma) return;
+    if (xr_manual_override_live()) {
+        pthread_mutex_lock(&g_xr_latch_mu);
+        if (xr_manual_is_active() && xr_ctl_lease_fresh(g_exposure_ctl)) {
+            xr_latch_locked(self, 0.0f, gamma);
+            float manual_gamma = g_xr_latched_gamma;
+            pthread_mutex_unlock(&g_xr_latch_mu);
+            g_xr_orig_set_gamma(self, manual_gamma);
+            return;
+        }
+        pthread_mutex_unlock(&g_xr_latch_mu);
+    }
+    g_xr_orig_set_gamma(self, gamma);
+}
+
+static int xr_exposure_signature_ok(void) {
+    uintptr_t b = g_xr_base;
+    uint64_t lcg_slot = __atomic_load_n((const uint64_t *)(b + XR_SLOT_LCG_GET), __ATOMIC_ACQUIRE);
+    uint64_t exp_get_slot = __atomic_load_n((const uint64_t *)(b + XR_SLOT_EXP_GET), __ATOMIC_ACQUIRE);
+    uint64_t exp_set_slot = __atomic_load_n((const uint64_t *)(b + XR_SLOT_EXP_SET), __ATOMIC_ACQUIRE);
+    uint64_t gamma_get_slot = __atomic_load_n((const uint64_t *)(b + XR_SLOT_GAMMA_GET), __ATOMIC_ACQUIRE);
+    uint64_t gamma_set_slot = __atomic_load_n((const uint64_t *)(b + XR_SLOT_GAMMA_SET), __ATOMIC_ACQUIRE);
+    if (lcg_slot != b + XR_FN_LCG_GET || exp_get_slot != b + XR_FN_EXP_GET ||
+        exp_set_slot != b + XR_FN_EXP_SET || gamma_get_slot != b + XR_FN_GAMMA_GET ||
+        gamma_set_slot != b + XR_FN_GAMMA_SET) {
+        logmsg("EXPOSURE signature mismatch: vtable slots lcg=%lx exp_get=%lx exp_set=%lx "
+               "gamma_get=%lx gamma_set=%lx base=%lx\n",
+               (unsigned long)lcg_slot, (unsigned long)exp_get_slot,
+               (unsigned long)exp_set_slot, (unsigned long)gamma_get_slot,
+               (unsigned long)gamma_set_slot, (unsigned long)b);
+        return 0;
+    }
+    static const uint32_t kSetWords[4] = {
+        0x6dbd23e9u, 0xa9017bfdu, 0xa9024ff4u, 0x910043fdu,
+    };
+    static const uint32_t kGammaWords[4] = {
+        0x1e202000u, 0x54000086u, 0x1e260009u, 0x91158008u,
+    };
+    for (int i = 0; i < 4; i++) {
+        uint32_t set_w = *(const volatile uint32_t *)(b + XR_FN_EXP_SET + (uintptr_t)i * 4u);
+        uint32_t gamma_w = *(const volatile uint32_t *)(b + XR_FN_GAMMA_SET + (uintptr_t)i * 4u);
+        if (set_w != kSetWords[i] || gamma_w != kGammaWords[i]) {
+            logmsg("EXPOSURE signature mismatch: code words i=%d set=%08x/%08x gamma=%08x/%08x\n",
+                   i, set_w, kSetWords[i], gamma_w, kGammaWords[i]);
+            return 0;
+        }
+    }
+    g_xr_orig_exp_slot = exp_set_slot;
+    g_xr_orig_gamma_slot = gamma_set_slot;
+    g_xr_orig_set_exposure = (xr_set_exp_fn)(uintptr_t)exp_set_slot;
+    g_xr_orig_set_gamma = (xr_set_gamma_fn)(uintptr_t)gamma_set_slot;
+    g_xr_get_exposure = (xr_get_exp_fn)(uintptr_t)exp_get_slot;
+    g_xr_get_gamma = (xr_get_gamma_fn)(uintptr_t)gamma_get_slot;
+    g_xr_get_lcg = (xr_get_lcg_fn)(uintptr_t)lcg_slot;
+    return 1;
+}
+
+static int xr_page_prot(uintptr_t addr) {
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps",
+                          O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    char buf[16384];
+    size_t used = 0;
+    int result = -1;
+    for (;;) {
+        ssize_t n = syscall(SYS_read, fd, buf + used, sizeof(buf) - 1u - used);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) {
+            if (used > 0) {
+                buf[used] = '\0';
+                char *line = buf;
+                char *nl = strchr(line, '\n');
+                while (line && *line) {
+                    if (nl) *nl = '\0';
+                    unsigned long long s = 0, e = 0;
+                    char perms[8] = {0};
+                    if (sscanf(line, "%llx-%llx %7s", &s, &e, perms) == 3 &&
+                        addr >= (uintptr_t)s && addr < (uintptr_t)e) {
+                        int prot = 0;
+                        if (perms[0] == 'r') prot |= PROT_READ;
+                        if (perms[1] == 'w') prot |= PROT_WRITE;
+                        if (perms[2] == 'x') prot |= PROT_EXEC;
+                        result = prot;
+                        break;
+                    }
+                    if (!nl) break;
+                    line = nl + 1;
+                    nl = strchr(line, '\n');
+                }
+            }
+            break;
+        }
+        used += (size_t)n;
+        buf[used] = '\0';
+        char *line = buf;
+        char *nl = strchr(line, '\n');
+        while (nl) {
+            *nl = '\0';
+            unsigned long long s = 0, e = 0;
+            char perms[8] = {0};
+            if (sscanf(line, "%llx-%llx %7s", &s, &e, perms) == 3 &&
+                addr >= (uintptr_t)s && addr < (uintptr_t)e) {
+                int prot = 0;
+                if (perms[0] == 'r') prot |= PROT_READ;
+                if (perms[1] == 'w') prot |= PROT_WRITE;
+                if (perms[2] == 'x') prot |= PROT_EXEC;
+                result = prot;
+                goto done;
+            }
+            line = nl + 1;
+            nl = strchr(line, '\n');
+        }
+        size_t rem = (size_t)((buf + used) - line);
+        if (rem > 0) memmove(buf, line, rem);
+        used = rem;
+        if (used == sizeof(buf) - 1u) break;
+    }
+done:
+    syscall(SYS_close, fd);
+    return result;
+}
+
+static int xr_patch_two_slots(uintptr_t slot_a, uint64_t expect_a, uint64_t write_a,
+                              uintptr_t slot_b, uint64_t expect_b, uint64_t write_b) {
+    volatile uint64_t *pa = (volatile uint64_t *)slot_a;
+    volatile uint64_t *pb = (volatile uint64_t *)slot_b;
+    if (__atomic_load_n(pa, __ATOMIC_ACQUIRE) != expect_a ||
+        __atomic_load_n(pb, __ATOMIC_ACQUIRE) != expect_b) {
+        return 0;
+    }
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return 0;
+    uintptr_t pa_page = slot_a & ~((uintptr_t)ps - 1u);
+    uintptr_t pb_page = slot_b & ~((uintptr_t)ps - 1u);
+    uintptr_t start = pa_page < pb_page ? pa_page : pb_page;
+    uintptr_t end = (pa_page > pb_page ? pa_page : pb_page) + (uintptr_t)ps;
+    int prot = g_xr_slot_orig_prot;
+    if (prot < 0) {
+        prot = xr_page_prot(slot_a);
+        if (prot < 0) return 0;
+        g_xr_slot_orig_prot = prot;
+    }
+    if (mprotect((void *)start, (size_t)(end - start), prot | PROT_WRITE) != 0) return 0;
+    __atomic_store_n(pa, write_a, __ATOMIC_RELEASE);
+    __atomic_store_n(pb, write_b, __ATOMIC_RELEASE);
+    __builtin___clear_cache((char *)start, (char *)end);
+    if (mprotect((void *)start, (size_t)(end - start), prot) != 0) {
+        logmsg("EXPOSURE mprotect restore failed prot=%d errno=%d\n", prot, errno);
+    }
+    return 1;
+}
+
+static void *xr_exposure_monitor_thread(void *arg) {
+    (void)arg;
+    int patched = 0;
+    int sig_logged = 0;
+    int fail_logged = -1;
+    for (;;) {
+        if (!g_exposure_ctl) g_exposure_ctl = xr_try_map_exposure_ctl();
+        NightvisionExposureCtl *c = g_exposure_ctl;
+        int want = xr_ctl_lease_fresh(c);
+        if (want && !patched) {
+            if (!g_xr_exposure_ready) {
+                if (!sig_logged) {
+                    sig_logged = 1;
+                    logmsg("EXPOSURE signature check failed; manual exposure disabled\n");
+                }
+            } else {
+                uintptr_t base = g_xr_base;
+                uint64_t wrapper_set = (uint64_t)(uintptr_t)&xr_exposure_setter_override;
+                uint64_t wrapper_gamma = (uint64_t)(uintptr_t)&xr_gamma_setter_override;
+                if (xr_patch_two_slots(base + XR_SLOT_EXP_SET, g_xr_orig_exp_slot, wrapper_set,
+                                       base + XR_SLOT_GAMMA_SET, g_xr_orig_gamma_slot, wrapper_gamma)) {
+                    pthread_mutex_lock(&g_xr_latch_mu);
+                    g_xr_manual_generation++;
+                    if (g_xr_manual_generation == 0) g_xr_manual_generation = 1;
+                    g_xr_latched = 0;
+                    xr_manual_set_active(1);
+                    pthread_mutex_unlock(&g_xr_latch_mu);
+                    patched = 1;
+                    fail_logged = -1;
+                    logmsg("EXPOSURE patch enabled exposure_us=%u\n",
+                           (unsigned)(c ? __atomic_load_n(&c->exposure_us, __ATOMIC_ACQUIRE) : 0));
+                } else if (fail_logged != 1) {
+                    fail_logged = 1;
+                    logmsg("EXPOSURE could not patch vtable slots\n");
+                }
+            }
+        } else if (!want && patched) {
+            pthread_mutex_lock(&g_xr_latch_mu);
+            xr_manual_set_active(0);
+            g_xr_latched = 0;
+            pthread_mutex_unlock(&g_xr_latch_mu);
+            uintptr_t base = g_xr_base;
+            if (xr_patch_two_slots(base + XR_SLOT_EXP_SET,
+                                   (uint64_t)(uintptr_t)&xr_exposure_setter_override,
+                                   g_xr_orig_exp_slot,
+                                   base + XR_SLOT_GAMMA_SET,
+                                   (uint64_t)(uintptr_t)&xr_gamma_setter_override,
+                                   g_xr_orig_gamma_slot)) {
+                patched = 0;
+                fail_logged = -1;
+                logmsg("EXPOSURE patch restored\n");
+            } else if (fail_logged != 0) {
+                fail_logged = 0;
+                logmsg("EXPOSURE could not restore vtable slots; retrying\n");
+            }
+        }
+        if (c &&
+            __atomic_load_n(&c->magic, __ATOMIC_ACQUIRE) == NIGHTVISION_EXPOSURE_MAGIC &&
+            __atomic_load_n(&c->version, __ATOMIC_ACQUIRE) == NIGHTVISION_EXPOSURE_VERSION) {
+            __atomic_store_n(&c->hook_pid, (uint32_t)getpid(), __ATOMIC_RELAXED);
+            __atomic_store_n(&c->patch_active, (uint32_t)patched, __ATOMIC_RELEASE);
+        }
+        struct timespec ts = {0, 20 * 1000 * 1000L};
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void xr_exposure_start_monitor(void) {
+    g_xr_main_found = 0;
+    g_xr_base = 0;
+    dl_iterate_phdr(xr_find_main_cb, NULL);
+    if (!g_xr_main_found) {
+        logmsg("EXPOSURE could not find main executable base; manual exposure disabled\n");
+        return;
+    }
+    if (!xr_exposure_signature_ok()) {
+        logmsg("EXPOSURE vtable/code signature check failed; manual exposure disabled\n");
+        return;
+    }
+    g_xr_exposure_ready = 1;
+    g_exposure_ctl = xr_try_map_exposure_ctl();
+    pthread_t th;
+    if (pthread_create(&th, NULL, xr_exposure_monitor_thread, NULL) != 0) {
+        g_xr_exposure_ready = 0;
+        logmsg("EXPOSURE could not start monitor thread; manual exposure disabled\n");
+        return;
+    }
+    pthread_detach(th);
+    logmsg("EXPOSURE monitor ready base=%lx set=%lx gamma=%lx\n",
+           (unsigned long)g_xr_base, (unsigned long)g_xr_orig_exp_slot,
+           (unsigned long)g_xr_orig_gamma_slot);
+}
+
 static void init_shm(void) {
     if (!g_is_xr || g_shm) return;
     int fd = (int)syscall(SYS_openat, AT_FDCWD, SIDECAM_PATH,
@@ -350,6 +775,7 @@ __attribute__((constructor)) static void sidecam_init(void) {
         if (strcmp(base, "XRService") == 0) {
             g_is_xr = 1;
             init_shm();
+            xr_exposure_start_monitor();
             logmsg("HOOK constructor pid=%d exe=%s\n", getpid(), exe);
         } else if (strcmp(base, "vrcompositor") == 0) {
             g_is_comp = 1;

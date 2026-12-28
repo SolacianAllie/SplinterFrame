@@ -53,4 +53,31 @@ typedef struct {
     volatile uint32_t pid;
 } NightvisionFallbackCtl;
 
+/* Short-lived manual-exposure lease shared by the panel/backend and the
+ * preloaded XRService hook. The hook only patches DeckardCaptureSource's
+ * exposure/gain and gamma vtable entries while enabled!=0 and heartbeat_ms is
+ * fresh, forces cameraSet=0 so all tracking cameras get the same values, and
+ * restores the original entries byte-for-byte when the lease is cleared or
+ * expires. hook_pid/patch_active are written back by the hook for status. */
+#define NIGHTVISION_EXPOSURE_PATH "/dev/shm/frame-nightvision-exposure"
+#define NIGHTVISION_EXPOSURE_MAGIC 0x5845564Eu /* "NVEX" */
+#define NIGHTVISION_EXPOSURE_VERSION 1u
+#define NIGHTVISION_EXPOSURE_LEASE_MS 3000u
+#define NIGHTVISION_EXPOSURE_MIN_US 1000u
+#define NIGHTVISION_EXPOSURE_MAX_US 22000u
+#define NIGHTVISION_EXPOSURE_DEFAULT_US 8330u
+
+typedef struct {
+    volatile uint32_t magic;
+    volatile uint32_t version;
+    volatile uint32_t heartbeat_ms;
+    volatile uint32_t pid;
+    volatile uint32_t enabled;
+    volatile uint32_t exposure_us;
+    volatile uint32_t hook_pid;
+    volatile uint32_t patch_active;
+    volatile uint32_t reserved0;
+    volatile uint32_t reserved1;
+} NightvisionExposureCtl;
+
 #endif

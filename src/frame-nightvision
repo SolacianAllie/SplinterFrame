@@ -4,7 +4,8 @@
 
 Night Vision turns on full-screen Room View (from the IR tracking cameras),
 the IR emitter, the headset's existing monochrome passthrough tint, and
-invisible boundary settings.  While Night Vision is active, XRService's IR
+invisible boundary settings.  The IR floods can also be switched off and on
+manually while Night Vision stays active.  While Night Vision is active, XRService's IR
 emitter mode is forced Enabled (1) instead of Auto (2) so camera exposure
 cannot modulate the emitter pulse width (which otherwise shuts the floods off
 near a bright IR source and drives them to high beam in the dark).  The
@@ -30,7 +31,8 @@ restarting SteamVR.
 
 Usage: frame-nightvision on|off|toggle|status
        frame-nightvision side [on|off|toggle|status|position [reset|left <x> <y>|right <x> <y>|scale <percent>]]
-       frame-nightvision ir [status|brightness <5-75 mA>|reset]
+       frame-nightvision ir [status|on|off|toggle|brightness <5-75 mA>|reset]
+       frame-nightvision exposure [status|on [ms]|off|toggle|set <ms>|reset]
 """
 
 import base64
@@ -46,7 +48,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -65,6 +69,18 @@ SIDE_VIEWER_UNIT = "frame-sidecam-viewer.service"
 SIDE_VIEWER_UNIT_NAME = "frame-sidecam-viewer"
 SIDE_POSITION_FILE = HOME / ".config/frame-sidecam/positions"
 IR_BRIGHTNESS_FILE = HOME / ".config/frame-nightvision/ir-brightness"
+IR_FLOODS_FILE = HOME / ".config/frame-nightvision/ir-floods"
+IR_FLOODS_DEFAULT = True
+MANUAL_EXPOSURE_FILE = HOME / ".config/frame-nightvision/manual-exposure"
+MANUAL_EXPOSURE_LOCK = HOME / ".config/frame-nightvision/manual-exposure.lock"
+EXPOSURE_SHM = "/dev/shm/frame-nightvision-exposure"
+EXPOSURE_SHM_MAGIC = 0x5845564E  # "NVEX"
+EXPOSURE_SHM_VERSION = 1
+EXPOSURE_SHM_SIZE = 40
+EXPOSURE_LEASE_MS = 3000
+EXPOSURE_MIN_US = 1000
+EXPOSURE_MAX_US = 22000
+EXPOSURE_DEFAULT_US = 8330
 SIDE_DROPIN = HOME / ".config/systemd/user/steamvr.service.d/sidecam.conf"
 SIDE_HOOK = HOME / ".local/lib/frame-nightvision-app/libsidecam-hook.so"
 SIDE_HOOK_BACKUP = HOME / ".local/share/frame-nightvision-app/libsidecam-hook.so"
@@ -553,6 +569,25 @@ def write_ir_target_raw(raw):
     return raw
 
 
+def ir_floods_enabled():
+    """Return whether the IR flood switch is ON (saved preference, default ON)."""
+    try:
+        text = IR_FLOODS_FILE.read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return IR_FLOODS_DEFAULT
+    if text in ("0", "off", "false", "no", "disabled"):
+        return False
+    if text in ("1", "on", "true", "yes", "enabled"):
+        return True
+    return IR_FLOODS_DEFAULT
+
+
+def write_ir_floods_enabled(enabled):
+    enabled = bool(enabled)
+    _atomic_write_text(IR_FLOODS_FILE, "1\n" if enabled else "0\n", mode=0o644)
+    return enabled
+
+
 def led_snapshot():
     state, brightness = led_read()
     return {"led_state": state, "brightness": brightness,
@@ -601,8 +636,32 @@ def led_fault_text():
     return None if text.lower() in ("", "none") else text
 
 
+def led_disable():
+    """Turn both IR flood sides off in the verified order (brightness, state)."""
+    state, _ = led_read()
+    if state.lower() == "enable":
+        led_write("brightness", 0)
+        led_write("led_state", 0)
+    else:
+        led_write("brightness", 0)
+    return led_read()
+
+
+def led_reassert_off():
+    """Keep the IR floods disabled while the switch is OFF and Night Vision is on."""
+    state, brightness = led_read()
+    if state.lower() != "disable" or brightness != 0:
+        state, brightness = led_disable()
+    if state.lower() == "enable" or brightness != 0:
+        raise RuntimeError(
+            f"IR LED did not disable (state={state!r}, brightness={brightness})")
+    return state, brightness
+
+
 def led_reassert_target():
-    """Enable the IR floods if needed and enforce the saved user brightness."""
+    """Enforce the saved IR flood switch and brightness while Night Vision is on."""
+    if not ir_floods_enabled():
+        return led_reassert_off()
     target = ir_target_raw()
     state, brightness = led_read()
     if state.lower() != "enable":
@@ -664,13 +723,7 @@ def led_restore(orig):
             led_write("led_state", 1)
         return led_apply_current_raw(target)
     # Verified disable order: brightness first, then led_state.
-    state, _ = led_read()
-    if state.lower() == "enable":
-        led_write("brightness", 0)
-        led_write("led_state", 0)
-    else:
-        led_write("brightness", 0)
-    return led_read()
+    return led_disable()
 
 
 # --------------------------------------------------------------------------- #
@@ -1003,6 +1056,181 @@ def _atomic_write_text(path, text, mode=0o644):
         os.fsync(f.fileno())
     os.chmod(tmp, mode)
     os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------- #
+# Manual tracking-camera exposure preference + XRService lease
+# --------------------------------------------------------------------------- #
+
+def clamp_exposure_us(us):
+    return max(EXPOSURE_MIN_US, min(EXPOSURE_MAX_US, int(us)))
+
+
+def exposure_ms_text(us):
+    return f"{clamp_exposure_us(us) / 1000.0:.2f} ms"
+
+
+def parse_exposure_ms(value):
+    text = str(value).strip().lower()
+    if text.endswith("ms"):
+        text = text[:-2].strip()
+    if not re.fullmatch(r"\d+(?:\.\d+)?", text):
+        raise RuntimeError("manual exposure must be 1.00 to 22.00 ms in 0.01 ms steps")
+    whole, _, frac = text.partition(".")
+    frac = frac.rstrip("0")
+    if len(frac) > 2:
+        raise RuntimeError("manual exposure must be 1.00 to 22.00 ms in 0.01 ms steps")
+    us = int(whole) * 1000 + int((frac + "00")[:2]) * 10
+    if us < EXPOSURE_MIN_US or us > EXPOSURE_MAX_US:
+        raise RuntimeError("manual exposure must be between 1.00 and 22.00 ms")
+    return us
+
+
+def manual_exposure_text(setting):
+    return (f"enabled={1 if setting.get('enabled') else 0}\n"
+            f"exposure_us={clamp_exposure_us(setting.get('exposure_us', EXPOSURE_DEFAULT_US))}\n")
+
+
+@contextmanager
+def manual_exposure_lock():
+    MANUAL_EXPOSURE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(MANUAL_EXPOSURE_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                break
+            except InterruptedError:
+                continue
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def read_manual_exposure_setting_unlocked():
+    setting = {"enabled": False, "exposure_us": EXPOSURE_DEFAULT_US}
+    try:
+        text = MANUAL_EXPOSURE_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return setting
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().lower()
+        value = value.strip()
+        if not value:
+            continue
+        if key == "enabled":
+            setting["enabled"] = value.lower() in ("1", "true", "yes", "on")
+        elif key == "exposure_us":
+            try:
+                setting["exposure_us"] = clamp_exposure_us(int(value))
+            except ValueError:
+                pass
+    return setting
+
+
+def write_manual_exposure_setting_locked(setting):
+    clean = {
+        "enabled": bool(setting.get("enabled")),
+        "exposure_us": clamp_exposure_us(setting.get("exposure_us", EXPOSURE_DEFAULT_US)),
+    }
+    _atomic_write_text(MANUAL_EXPOSURE_FILE, manual_exposure_text(clean), mode=0o644)
+    return clean
+
+
+def monotonic_ms32():
+    return (time.monotonic_ns() // 1_000_000) & 0xffffffff
+
+
+def _exposure_shm_open():
+    fd = os.open(EXPOSURE_SHM, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        st = os.fstat(fd)
+        if st.st_size < EXPOSURE_SHM_SIZE:
+            os.ftruncate(fd, EXPOSURE_SHM_SIZE)
+        head = os.pread(fd, 8, 0)
+        if len(head) == 8 and struct.unpack("<II", head) == (EXPOSURE_SHM_MAGIC,
+                                                              EXPOSURE_SHM_VERSION):
+            return fd
+        # Publish a fresh header without touching it once valid. Write version
+        # and magic last so readers never see an initialized magic with zeroed
+        # version.
+        os.pwrite(fd, b"\x00" * (EXPOSURE_SHM_SIZE - 8), 8)
+        os.pwrite(fd, struct.pack("<I", EXPOSURE_SHM_VERSION), 4)
+        os.pwrite(fd, struct.pack("<I", EXPOSURE_SHM_MAGIC), 0)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def exposure_shm_write(active, exposure_us):
+    us = clamp_exposure_us(exposure_us)
+    try:
+        fd = _exposure_shm_open()
+    except OSError:
+        return False
+    try:
+        os.pwrite(fd, struct.pack("<I", us), 20)
+        if active:
+            os.pwrite(fd, struct.pack("<I", os.getpid() & 0xffffffff), 12)
+            os.pwrite(fd, struct.pack("<I", 1), 16)
+            os.pwrite(fd, struct.pack("<I", monotonic_ms32()), 8)
+        else:
+            os.pwrite(fd, struct.pack("<I", 0), 8)
+            os.pwrite(fd, struct.pack("<I", 0), 16)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def read_exposure_shm():
+    try:
+        with open(EXPOSURE_SHM, "rb") as f:
+            data = f.read(EXPOSURE_SHM_SIZE)
+    except OSError:
+        return None
+    if len(data) != EXPOSURE_SHM_SIZE:
+        return None
+    names = ("magic", "version", "heartbeat_ms", "pid", "enabled", "exposure_us",
+             "hook_pid", "patch_active", "reserved0", "reserved1")
+    return dict(zip(names, struct.unpack("<10I", data)))
+
+
+def manual_exposure_live_active():
+    state = read_state()
+    return bool(state and state.get("active")
+                and (not state.get("boot_id") or state.get("boot_id") == boot_id()))
+
+
+def refresh_manual_exposure_lease_locked(live_active=None):
+    setting = read_manual_exposure_setting_unlocked()
+    if live_active is None:
+        live_active = manual_exposure_live_active()
+    exposure_shm_write(bool(live_active and setting["enabled"]), setting["exposure_us"])
+    return setting
+
+
+def clear_manual_exposure_lease():
+    exposure_shm_write(False, EXPOSURE_DEFAULT_US)
+
+
+def refresh_manual_exposure_now(live_active=True):
+    try:
+        with manual_exposure_lock():
+            refresh_manual_exposure_lease_locked(live_active=live_active)
+        return True
+    except OSError:
+        return False
 
 
 def preview_size(scale):
@@ -2148,6 +2376,7 @@ def cmd_on():
                 write_state(state)
         if not watchdog_unit_active():
             start_watchdog()
+        refresh_manual_exposure_now(True)
         log(f"Night vision ON (full-screen Room View, headset passthrough hue {hue:g}).")
         return 0
 
@@ -2209,7 +2438,10 @@ def cmd_on():
                 f"available yet: {arc_cs.get('last_error')}")
 
     try:
-        log(f"Enabling IR emitter (was {led_orig}) ...")
+        if ir_floods_enabled():
+            log(f"Enabling IR floods (was {led_orig}) ...")
+        else:
+            log(f"IR flood switch is OFF; keeping IR floods disabled (was {led_orig}) ...")
         led_reassert_target()
         prev_mode, mode_changed = force_ir_emitter_enabled()
         if mode_changed:
@@ -2238,6 +2470,7 @@ def cmd_on():
                 write_state(state)
         log("Starting watchdog ...")
         start_watchdog()
+        refresh_manual_exposure_now(True)
     except Exception as exc:  # noqa: BLE001
         log(f"Activation failed: {exc}")
         log("Rolling back to the snapshot ...")
@@ -2245,6 +2478,7 @@ def cmd_on():
             stop_watchdog()
         except Exception:
             pass
+        clear_manual_exposure_lease()
         try:
             led_restore(led_orig)
         except Exception as e2:  # noqa: BLE001
@@ -2290,7 +2524,10 @@ def cmd_on():
     log("Night vision ON.")
     log("  - full-screen Room View from the IR tracking cameras")
     log(f"  - monochrome tint copied from headset passthrough (hue {hue:g})")
-    log("  - IR emitter enabled")
+    if ir_floods_enabled():
+        log("  - IR floods enabled (switch ON; saved brightness applied)")
+    else:
+        log("  - IR floods disabled (switch OFF; emitter mode still forced Enabled)")
     log("  - IR emitter mode Enabled (Auto pulse-width modulation bypassed)")
     log("  - boundary opacity 0, Room View boundary opacity 0, floor perimeter off")
     log("  - watchdog active (reasserts Room View + LED + emitter mode + settings)")
@@ -2307,6 +2544,7 @@ def restore_everything(state, label="Night vision OFF."):
     led_orig = state.get("led") if isinstance(state.get("led"), dict) else {}
 
     stop_watchdog()
+    clear_manual_exposure_lease()
 
     # Side cameras do not own the IR floods; Night Vision restores the normal
     # SteamVR LED state even if the side-camera view remains active.
@@ -2392,6 +2630,7 @@ def cmd_off():
     if not state or not state.get("active"):
         # Idempotent: make sure no stray watchdog is running for us.
         stop_watchdog()
+        clear_manual_exposure_lease()
         log("Night vision is already OFF.")
         return 0
     if state.get("boot_id") and state.get("boot_id") != boot_id():
@@ -2500,6 +2739,7 @@ def cmd_ir(action, args):
         target = ir_target_raw()
         state, brightness = led_read()
         live_ma = ir_raw_to_ma(brightness) if brightness > 0 else 0
+        log(f"IR floods switch: {'ON' if ir_floods_enabled() else 'OFF'}")
         log(f"IR floods target: {ir_raw_to_ma(target)} mA (raw {target})")
         log(f"IR floods live: led_state={state} brightness={brightness} ({live_ma} mA)")
         fault = led_fault_text()
@@ -2519,6 +2759,27 @@ def cmd_ir(action, args):
             log(f"IR emitter mode: live {ir_emitter_mode_label(live_mode)}{note}")
         except Exception as exc:  # noqa: BLE001
             log(f"IR emitter mode: unavailable ({exc})")
+        return 0
+    if action in ("on", "off", "toggle"):
+        enabled = (not ir_floods_enabled()) if action == "toggle" else (action == "on")
+        write_ir_floods_enabled(enabled)
+        if ir_feature_active():
+            state, brightness = led_reassert_target()
+            try:
+                prev_mode, mode_changed = force_ir_emitter_enabled()
+                if mode_changed:
+                    log(f"IR emitter mode forced Enabled (was {ir_emitter_mode_label(prev_mode)}).")
+            except Exception as exc:  # noqa: BLE001
+                log(f"IR emitter mode reassert warning: {exc}")
+            if enabled:
+                log(f"IR floods switched ON: {ir_raw_to_ma(brightness)} mA "
+                    f"(raw {brightness}); live {state}.")
+            else:
+                log(f"IR floods switched OFF: live led_state={state} brightness={brightness}; "
+                    "Night Vision remains active.")
+        else:
+            log(f"IR floods switch {'ON' if enabled else 'OFF'} (saved; applies while "
+                "Night Vision is on).")
         return 0
     if action == "reset":
         ma = IR_BRIGHTNESS_DEFAULT_MA
@@ -2540,10 +2801,96 @@ def cmd_ir(action, args):
                 log(f"IR emitter mode forced Enabled (was {ir_emitter_mode_label(prev_mode)}).")
         except Exception as exc:  # noqa: BLE001
             log(f"IR emitter mode reassert warning: {exc}")
-        log(f"IR floods set to {ir_raw_to_ma(brightness)} mA (raw {brightness}); live."
-            f" {state}.")
+        if ir_floods_enabled():
+            log(f"IR floods set to {ir_raw_to_ma(brightness)} mA (raw {brightness}); live."
+                f" {state}.")
+        else:
+            log(f"IR flood brightness saved at {ma} mA (raw {raw}); switch is OFF "
+                f"(live led_state={state} brightness={brightness}).")
     else:
         log(f"IR floods set to {ma} mA (raw {raw}); applies while Night Vision is on.")
+    return 0
+
+
+def cmd_exposure(action, args):
+    if action == "status":
+        with manual_exposure_lock():
+            setting = read_manual_exposure_setting_unlocked()
+        live_nv = manual_exposure_live_active()
+        us = setting["exposure_us"]
+        log(f"Manual exposure preference: {'ON' if setting['enabled'] else 'OFF'} "
+            f"at {exposure_ms_text(us)} ({us} us)")
+        log("  range: 1.00-22.00 ms in 0.01 ms steps, equal across all tracking cameras")
+        if not live_nv:
+            log("  Night Vision: OFF (live lease inactive; automatic exposure untouched)")
+        elif not setting["enabled"]:
+            log("  Night Vision: ON; manual exposure OFF (automatic exposure active)")
+        else:
+            log("  Night Vision: ON; manual exposure ON")
+        h = read_exposure_shm()
+        if h is None:
+            log("  XRService lease: not initialized (hook not reporting; automatic exposure active)")
+            return 0
+        hdr_ok = (h["magic"] == EXPOSURE_SHM_MAGIC
+                  and h["version"] == EXPOSURE_SHM_VERSION)
+        hb_age = None
+        if h["heartbeat_ms"]:
+            hb_age = (monotonic_ms32() - h["heartbeat_ms"]) & 0xffffffff
+        fresh = bool(hdr_ok and h["enabled"] and hb_age is not None
+                     and hb_age <= EXPOSURE_LEASE_MS)
+        if not hdr_ok:
+            log(f"  XRService lease: incompatible header magic=0x{h['magic']:08x} "
+                f"version={h['version']}")
+            return 0
+        age_txt = f"{hb_age} ms" if hb_age is not None else "none"
+        log(f"  XRService lease: enabled={h['enabled']} exposure={h['exposure_us']} us "
+            f"heartbeat_age={age_txt} fresh={'yes' if fresh else 'no'} "
+            f"patch_active={h['patch_active']}")
+        xr_pids = xrservice_pids()
+        if h["patch_active"] and h["hook_pid"] in xr_pids:
+            log(f"  XRService patch: active (pid {h['hook_pid']})")
+        elif h["hook_pid"]:
+            log(f"  XRService patch: not active (hook pid {h['hook_pid']}, "
+                f"XRService pids={xr_pids or 'none'})")
+        else:
+            log("  XRService patch: not reporting (hook not loaded in XRService yet)")
+        return 0
+
+    with manual_exposure_lock():
+        setting = read_manual_exposure_setting_unlocked()
+        if action == "on":
+            if args:
+                setting["exposure_us"] = parse_exposure_ms(args[0])
+            setting["enabled"] = True
+        elif action == "off":
+            setting["enabled"] = False
+        elif action == "toggle":
+            setting["enabled"] = not setting["enabled"]
+        elif action == "set":
+            setting["exposure_us"] = parse_exposure_ms(args[0])
+        elif action == "reset":
+            setting["exposure_us"] = EXPOSURE_DEFAULT_US
+        setting = write_manual_exposure_setting_locked(setting)
+        live_nv = manual_exposure_live_active()
+        exposure_shm_write(bool(live_nv and setting["enabled"]), setting["exposure_us"])
+
+    us_txt = f"{exposure_ms_text(setting['exposure_us'])} ({setting['exposure_us']} us)"
+    state_txt = "ON" if setting["enabled"] else "OFF"
+    if action in ("on", "off", "toggle"):
+        log(f"Manual exposure {state_txt} at {us_txt}.")
+    else:
+        log(f"Manual exposure set to {us_txt}; manual mode is {state_txt}.")
+    if action == "off":
+        if live_nv:
+            log("  Live override cleared; automatic exposure restored.")
+        else:
+            log("  Saved preference off; automatic exposure untouched.")
+    elif live_nv and setting["enabled"]:
+        log("  Live lease refreshed; applies equally to all tracking cameras.")
+    elif not live_nv:
+        log("  Night Vision is OFF; preference saved and will apply when Night Vision turns on.")
+    else:
+        log("  Manual mode is OFF; automatic exposure remains active.")
     return 0
 
 
@@ -2563,6 +2910,23 @@ def _on_sigterm(signum, frame):
     STOP_WATCHDOG = True
 
 
+def _manual_exposure_watchdog_loop(stop_event, logmsg):
+    last_error = None
+    while not stop_event.is_set():
+        try:
+            with manual_exposure_lock():
+                if stop_event.is_set():
+                    break
+                refresh_manual_exposure_lease_locked(live_active=manual_exposure_live_active())
+            last_error = None
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if msg != last_error:
+                logmsg(f"manual exposure lease refresh failed: {msg}")
+                last_error = msg
+        stop_event.wait(0.5)
+
+
 def run_watchdog():
     signal.signal(signal.SIGTERM, _on_sigterm)
     signal.signal(signal.SIGINT, _on_sigterm)
@@ -2573,6 +2937,10 @@ def run_watchdog():
         pass
     logmsg = lambda m: wlog(m)
     logmsg(f"watchdog started pid={os.getpid()}")
+    lease_stop = threading.Event()
+    lease_thread = threading.Thread(target=_manual_exposure_watchdog_loop,
+                                    args=(lease_stop, logmsg), daemon=True)
+    lease_thread.start()
     last_pid = None
     last_settings_check = 0.0
     last_preload_check = 0.0
@@ -2711,6 +3079,11 @@ def run_watchdog():
                     break
                 time.sleep(0.1)
     finally:
+        lease_stop.set()
+        lease_thread.join(timeout=1.0)
+        # Do not clear the shared manual-exposure lease here: an explicit off
+        # clears it, a watchdog restart should not briefly drop manual
+        # exposure, and an unexpected stop fails safe when the lease expires.
         try:
             if WATCHDOG_PID.exists() and WATCHDOG_PID.read_text().strip() == str(os.getpid()):
                 WATCHDOG_PID.unlink(missing_ok=True)
@@ -2745,7 +3118,10 @@ Commands:
            show, reset, move or resize the side-camera mirrors
 
   ir [status]
-           show the saved IR flood brightness and live LED current
+           show the saved IR flood switch/brightness and live LED current
+  ir on | off | toggle
+           switch the IR floods on or off while Night Vision stays active;
+           saved persistently (default ON) and reasserted by the watchdog
   ir brightness <mA>
            set IR flood brightness from 5 to 75 mA (default 50 mA); saved
            persistently and applied live while Night Vision is on, with the
@@ -2757,6 +3133,37 @@ Commands:
            pre-activation mode is restored when Night Vision turns off, even
            if side cameras remain active
   ir reset reset IR flood brightness to the 50 mA default
+           The ir on/off switch is saved persistently (default ON) and applied
+           live while Night Vision is active. OFF disables the mp3317 LED
+           state/current while Night Vision and the forced-Enabled emitter
+           mode remain active; turning Night Vision off still restores the
+           normal pre-activation LED state.
+
+  exposure [status]
+           show the saved manual tracking-camera exposure preference and the
+           live XRService lease/patch status
+  exposure on [ms]
+           enable manual exposure using the saved value or MS (1.00 to
+           22.00 ms in 0.01 ms steps; default 8.33 ms). Saved persistently and
+           applied live while Night Vision is on
+  exposure off
+           disable manual exposure, restore automatic exposure, and keep the
+           saved exposure value
+  exposure toggle
+           toggle manual exposure
+  exposure set <ms>
+           set the saved exposure value (1.00 to 22.00 ms, 0.01 ms steps);
+           applies live only when manual exposure and Night Vision are on
+  exposure reset
+           reset the saved exposure value to the 8.33 ms default
+
+While manual exposure is on and Night Vision is active, all four tracking
+cameras receive the same exposure time; gain, LCG and gamma are latched at
+activation so automatic exposure cannot counteract the manual choice. Turning
+manual exposure or Night Vision off clears the runtime lease and restores
+normal automatic exposure; the saved preference is kept. The hook restores
+the XRService vtable entries when the lease is disabled, stale, or the hook/
+watchdog stops.
 
 Night Vision keeps SteamVR's Chaperone System itself enabled (steamvr.disableChaperone
 is untouched) because Steam Frame draws its own walls when it is switched off;
@@ -2780,6 +3187,8 @@ def main(argv):
     side_args = []
     ir_cmd = None
     ir_args = []
+    exposure_cmd = None
+    exposure_args = []
     if cmd == "side":
         if len(argv) == 2:
             side_cmd = "status"
@@ -2800,16 +3209,38 @@ def main(argv):
         else:
             ir_cmd = argv[2]
             ir_args = argv[3:]
-        if ir_cmd not in ("status", "brightness", "reset"):
+        if ir_cmd not in ("status", "on", "off", "toggle", "brightness", "reset"):
             print(f"unknown ir command: {ir_cmd}\n", file=sys.stderr)
             print(USAGE, end="", file=sys.stderr)
             return 2
-        if ir_cmd in ("status", "reset") and ir_args:
+        if ir_cmd in ("status", "on", "off", "toggle", "reset") and ir_args:
             print(f"too many arguments for ir {ir_cmd}\n", file=sys.stderr)
             print(USAGE, end="", file=sys.stderr)
             return 2
         if ir_cmd == "brightness" and len(ir_args) != 1:
             print("ir brightness needs one value in mA\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+    elif cmd == "exposure":
+        if len(argv) == 2:
+            exposure_cmd = "status"
+        else:
+            exposure_cmd = argv[2]
+            exposure_args = argv[3:]
+        if exposure_cmd not in ("status", "on", "off", "toggle", "set", "reset"):
+            print(f"unknown exposure command: {exposure_cmd}\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+        if exposure_cmd in ("status", "off", "toggle", "reset") and exposure_args:
+            print(f"too many arguments for exposure {exposure_cmd}\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+        if exposure_cmd == "on" and len(exposure_args) > 1:
+            print("too many arguments for exposure on\n", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
+        if exposure_cmd == "set" and len(exposure_args) != 1:
+            print("exposure set needs one value in ms\n", file=sys.stderr)
             print(USAGE, end="", file=sys.stderr)
             return 2
     else:
@@ -2822,7 +3253,8 @@ def main(argv):
             return 2
 
     is_status = ((cmd == "status") or (cmd == "side" and side_cmd == "status")
-                 or (cmd == "ir" and ir_cmd == "status"))
+                 or (cmd == "ir" and ir_cmd == "status")
+                 or (cmd == "exposure" and exposure_cmd == "status"))
     try:
         with Lock(timeout=3.0 if is_status else 12.0):
             # Self-heal the permanent dormant preload owned by the Night Vision app.
@@ -2837,6 +3269,8 @@ def main(argv):
                 return cmd_status()
             if cmd == "ir":
                 return cmd_ir(ir_cmd, ir_args)
+            if cmd == "exposure":
+                return cmd_exposure(exposure_cmd, exposure_args)
             if cmd == "side" and side_cmd == "status":
                 return side_status()
             if cmd == "side" and side_cmd == "position":
