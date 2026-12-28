@@ -2481,7 +2481,9 @@ static void update_fallback_dashboard_lock(FallbackDashboardLock &lock, bool nv,
     bool fallback = hmd_in_rotation_only_fallback();
     bool dashboard_visible = vr::VROverlay()->IsDashboardVisible();
     bool cameras_active = nv || side;
-    if (fallback && dashboard_visible && cameras_active) {
+    if (fallback && cameras_active) {
+        // Lock even while the dashboard is hidden so System opens directly into
+        // the head-locked position during a dark-room tracking outage.
         if (!lock.active) lock_fallback_dashboard(lock, nv, side);
         if (lock.active && now - lock.last_reassert >= std::chrono::milliseconds(50)) {
             lock.last_reassert = now;
@@ -2489,7 +2491,7 @@ static void update_fallback_dashboard_lock(FallbackDashboardLock &lock, bool nv,
         }
     } else {
         if (lock.active) release_fallback_dashboard_lock(lock, fallback, dashboard_visible);
-        if (!fallback && dashboard_visible &&
+        if (!fallback &&
             (lock.last_heal.time_since_epoch().count() == 0 ||
              now - lock.last_heal >= std::chrono::seconds(1))) {
             lock.last_heal = now;
