@@ -39,7 +39,7 @@ It runs entirely in user space on the Steam Frame's `steamos` account, keeps Ste
   - A native Vulkan/OpenVR viewer renders two upright mirrors on a curved head-locked overlay.
   - Selects the long-exposure half of the tracking camera's alternating exposure pairs.
   - Suppresses LED PWM flicker with per-frame brightness normalization while preserving a bright, high-contrast image.
-  - Area-averages the full sensor footprint into the preview (instead of point sampling) and applies an edge-preserving bilateral denoise before tone mapping, which substantially reduces dark-room sensor grain without adding motion ghosting.
+  - Area-averages the full sensor footprint into the preview (instead of point sampling) and applies a light 3×3 edge-preserving bilateral denoise before tone mapping, cutting dark-room sensor grain while preserving texture and sharpness without adding motion ghosting.
   - Copies the live passthrough monochrome tint hue and keeps mirror positions/scale persistent.
 
 Night Vision and the side cameras can be used together or independently. Side cameras do not control the IR floods; turning Night Vision off restores normal IR behavior even if the mirror view stays on. Turning side cameras off does not kill SteamVR UI or dashboard helpers.

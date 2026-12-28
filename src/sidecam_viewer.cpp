@@ -628,18 +628,20 @@ void box_downsample_rotated(const uint8_t *src, CameraRotation rot, const Mirror
     }
 }
 
-// Edge-preserving 5x5 bilateral filter on the area-averaged preview.  It
-// smooths the remaining dark-room sensor grain without smearing object edges;
-// the range exponent is kept in raw sensor units so the same filter works for
-// both the dim left camera (high display gain) and the brighter right camera.
+// Mild edge-preserving 3x3 bilateral filter on the area-averaged preview.  The
+// area average has already removed most of the sensor shot noise; this pass
+// only cleans the remaining grain without smearing low-contrast dark-room
+// detail like a wider filter does.  The range exponent stays in raw sensor
+// units so both the dim left camera and brighter right camera get the same
+// edge threshold regardless of display gain.
 void denoise_preview(const float *in, float *out, int w, int h) {
-    constexpr int R = 2;
+    constexpr int R = 1;
     static float spatial[(2 * R + 1) * (2 * R + 1)];
     static float range_lut[SIDE_LUT_SIZE];
     static bool init = false;
     if (!init) {
-        constexpr double sigma_s = 1.4;
-        constexpr double sigma_r = 4.5;
+        constexpr double sigma_s = 1.0;
+        constexpr double sigma_r = 2.0;
         for (int dy = -R; dy <= R; dy++) {
             for (int dx = -R; dx <= R; dx++) {
                 spatial[(dy + R) * (2 * R + 1) + (dx + R)] =
